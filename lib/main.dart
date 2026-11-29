@@ -9,8 +9,15 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'data/patient_repository.dart';
+import 'data/wound_upload.dart';
+import 'data/wound_upload_repository.dart';
+import 'data/wound_upload_service.dart';
 import 'firebase_options.dart';
+import 'models/braden_scale_result.dart';
 import 'models/patient.dart';
+
+export 'data/wound_upload.dart' show patientImageStorageDirectory;
+export 'models/braden_scale_result.dart';
 
 Future<String>? _initialAnonymousAuth;
 
@@ -42,12 +49,6 @@ Future<String> _ensureAnonymousUid() async {
   }
   return _signInAnonymouslyAndGetUid().timeout(const Duration(seconds: 20));
 }
-
-String patientImageStorageDirectory({
-  required String uid,
-  required String patientDocId,
-  required String uploadId,
-}) => 'patient_images/$uid/$patientDocId/$uploadId';
 
 bool _isAbortError(Object error) =>
     error.toString().contains('AbortError') ||
@@ -479,48 +480,12 @@ class FhirWoundObservation {
 // =======================================================
 // === 第一頁：病患清單 ===
 // =======================================================
-class BradenScaleResult {
-  final int totalScore;
-  final String riskLevel;
-  final Map<String, int>? subscaleScores;
-
-  const BradenScaleResult({
-    required this.totalScore,
-    required this.riskLevel,
-    this.subscaleScores,
-  });
-
-  factory BradenScaleResult.fromScore(
-    int totalScore, {
-    Map<String, int>? subscaleScores,
-  }) {
-    if (totalScore < 6 || totalScore > 23) {
-      throw RangeError.range(totalScore, 6, 23, 'totalScore');
-    }
-    return BradenScaleResult(
-      totalScore: totalScore,
-      riskLevel: riskLevelFor(totalScore),
-      subscaleScores: subscaleScores == null
-          ? null
-          : Map.unmodifiable(subscaleScores),
-    );
-  }
-
-  static String riskLevelFor(int score) {
-    if (score >= 19) return 'Low Risk';
-    if (score >= 15) return 'Mild Risk';
-    if (score >= 13) return 'Moderate Risk';
-    if (score >= 10) return 'High Risk';
-    return 'Severe Risk';
-  }
-
-  static Color riskColorFor(int score) {
-    if (score >= 19) return Colors.green;
-    if (score >= 15) return Colors.lightGreen;
-    if (score >= 13) return Colors.orange;
-    if (score >= 10) return Colors.deepOrange;
-    return Colors.red;
-  }
+Color _bradenRiskColorFor(int score) {
+  if (score >= 19) return Colors.green;
+  if (score >= 15) return Colors.lightGreen;
+  if (score >= 13) return Colors.orange;
+  if (score >= 10) return Colors.deepOrange;
+  return Colors.red;
 }
 
 enum _BradenInputMode { detailed, direct }
@@ -845,7 +810,7 @@ class _BradenScaleAssessmentSheetState
         ),
       );
     }
-    final color = BradenScaleResult.riskColorFor(score);
+    final color = _bradenRiskColorFor(score);
     return Card(
       color: color.withValues(alpha: 0.12),
       child: Padding(
@@ -995,7 +960,7 @@ class _PatientListPageState extends State<PatientListPage> {
                                   vertical: 6,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: BradenScaleResult.riskColorFor(
+                                  color: _bradenRiskColorFor(
                                     bradenResult!.totalScore,
                                   ),
                                   borderRadius: BorderRadius.circular(14),
@@ -1161,6 +1126,15 @@ class _PatientListPageState extends State<PatientListPage> {
                 if (snapshot.connectionState == ConnectionState.waiting) {
                   return const Center(child: CircularProgressIndicator());
                 }
+                if (snapshot.hasError) {
+                  debugPrint('載入病患清單失敗: ${snapshot.error}');
+                  return const Center(
+                    child: Text(
+                      '病患資料讀取失敗，請檢查網路後重試。',
+                      style: TextStyle(fontSize: 16, color: Colors.redAccent),
+                    ),
+                  );
+                }
                 if (!snapshot.hasData || snapshot.data!.isEmpty) {
                   return const Center(
                     child: Text(
@@ -1171,8 +1145,8 @@ class _PatientListPageState extends State<PatientListPage> {
                 }
                 var patientList = List<PatientRecord>.of(snapshot.data!);
                 patientList.sort(
-                  (a, b) =>
-                      a.patient.bradenScore.compareTo(b.patient.bradenScore),
+                  (a, b) => (a.patient.bradenScore ?? double.infinity)
+                      .compareTo(b.patient.bradenScore ?? double.infinity),
                 );
                 if (_searchQuery.isNotEmpty) {
                   patientList = patientList.where((item) {
@@ -1196,11 +1170,14 @@ class _PatientListPageState extends State<PatientListPage> {
                     final record = patientList[index];
                     final docId = record.documentId;
                     final p = record.patient;
-                    Color riskColor = p.bradenScore <= 12
+                    final bradenScore = p.bradenScore;
+                    final riskColor = bradenScore == null
+                        ? Colors.grey
+                        : bradenScore <= 12
                         ? Colors.redAccent
-                        : (p.bradenScore <= 14
-                              ? Colors.orangeAccent
-                              : Colors.greenAccent);
+                        : bradenScore <= 14
+                        ? Colors.orangeAccent
+                        : Colors.greenAccent;
 
                     return Card(
                       elevation: 3,
@@ -1208,7 +1185,7 @@ class _PatientListPageState extends State<PatientListPage> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14),
                         side: BorderSide(
-                          color: p.bradenScore <= 12
+                          color: bradenScore != null && bradenScore <= 12
                               ? Colors.redAccent.withValues(alpha: 0.6)
                               : Colors.transparent,
                           width: 1.5,
@@ -1322,7 +1299,9 @@ class _PatientListPageState extends State<PatientListPage> {
                                       ),
                                     ),
                                     child: Text(
-                                      'Braden: ${p.bradenScore.toInt()}分',
+                                      bradenScore == null
+                                          ? 'Braden: 未評估'
+                                          : 'Braden: ${bradenScore.toInt()}分',
                                       style: TextStyle(
                                         color: riskColor,
                                         fontWeight: FontWeight.bold,
@@ -2107,7 +2086,9 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                       _infoItem(
                         Icons.analytics,
                         'Braden',
-                        '${widget.patient.bradenScore.toInt()}分',
+                        widget.patient.bradenScore == null
+                            ? '未評估'
+                            : '${widget.patient.bradenScore!.toInt()}分',
                       ),
                     ],
                   ),
@@ -2119,6 +2100,15 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                       if (snapshot.connectionState ==
                           ConnectionState.waiting) {
                         return const Center(child: CircularProgressIndicator());
+                      }
+                      if (snapshot.hasError) {
+                        debugPrint('載入病患歷史紀錄失敗: ${snapshot.error}');
+                        return const Center(
+                          child: Text(
+                            '歷史紀錄讀取失敗，請檢查網路後重試。',
+                            style: TextStyle(color: Colors.redAccent),
+                          ),
+                        );
                       }
                       if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
                         return const Center(
@@ -3385,6 +3375,13 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
         return;
       }
     } else {
+      final bradenScore = widget.patient.bradenScore;
+      if (bradenScore == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('請先完成 Braden 評估，再匯出本次觀察紀錄。')),
+        );
+        return;
+      }
       for (var entry in _capturedWounds.entries) {
         String partName = entry.key;
         WoundPhotoRecord record = entry.value;
@@ -3392,7 +3389,7 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
         final fhirObservation = FhirWoundObservation(
           subject: widget.patient,
           bodySite: partName,
-          bradenScore: widget.patient.bradenScore,
+          bradenScore: bradenScore,
           features: record.features,
           woundTemp: record.woundTemp,
           referenceTemp: record.referenceTemp,
@@ -3506,115 +3503,92 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
       );
       return;
     }
+    final bradenScore = widget.patient.bradenScore;
+    if (bradenScore == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請先完成 Braden 評估，再上傳傷口觀察紀錄。')),
+      );
+      return;
+    }
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (context) => const Center(child: CircularProgressIndicator()),
     );
+    final completedSites = <String>[];
     try {
       final uid = await _ensureAnonymousUid();
-      final firestore = FirebaseFirestore.instance;
-      for (var entry in _capturedWounds.entries) {
-        String partName = entry.key;
-        WoundPhotoRecord record = entry.value;
-        final uploadId = DateTime.now().microsecondsSinceEpoch.toString();
-        final storageDirectory = patientImageStorageDirectory(
-          uid: uid,
-          patientDocId: widget.patientDocId,
-          uploadId: uploadId,
+      final records = _capturedWounds.entries.map((entry) {
+        final partName = entry.key;
+        final record = entry.value;
+        return WoundUploadRecord(
+          bodySite: partName,
+          rgbBytes: record.rgbBytes,
+          thermalBytes: record.thermalBytes,
+          buildBundle: ({
+            required String rgbUrl,
+            required String thermalUrl,
+          }) {
+            final fhirObservation = FhirWoundObservation(
+              subject: widget.patient,
+              bodySite: partName,
+              bradenScore: bradenScore,
+              features: record.features,
+              woundTemp: record.woundTemp,
+              referenceTemp: record.referenceTemp,
+              captureTime: record.captureTime,
+            );
+            final rgbMedia = FhirMedia(
+              subject: widget.patient,
+              url: rgbUrl,
+              title: 'RGB Optical Image',
+              bodySite: partName,
+              captureTime: record.captureTime,
+            );
+            final thermalMedia = FhirMedia(
+              subject: widget.patient,
+              url: thermalUrl,
+              title: 'Thermal Infrared Image',
+              bodySite: partName,
+              captureTime: record.captureTime,
+            );
+            final tempObservation = FhirTemperatureObservation(
+              subject: widget.patient,
+              temperature: record.woundTemp,
+              bodySite: partName,
+              captureTime: record.captureTime,
+            );
+            return {
+              "resourceType": "Bundle",
+              "type": "collection",
+              "timestamp": FieldValue.serverTimestamp(),
+              "effectiveDateTime": record.captureTime
+                  .toUtc()
+                  .toIso8601String(),
+              "bodySite": {"text": partName},
+              "entry": [
+                {"resource": fhirObservation.toJson()},
+                {"resource": tempObservation.toJson()},
+                {"resource": rgbMedia.toJson()},
+                {"resource": thermalMedia.toJson()},
+              ],
+            };
+          },
         );
-        final rgbReference = FirebaseStorage.instance.ref().child(
-          '$storageDirectory/rgb.jpg',
-        );
-        final thermalReference = FirebaseStorage.instance.ref().child(
-          '$storageDirectory/thermal.jpg',
-        );
-        final uploadedReferences = <Reference>[];
-
-        try {
-          await rgbReference.putData(
-            record.rgbBytes,
-            SettableMetadata(
-              contentType: 'image/jpeg',
-              customMetadata: {'bodySite': partName, 'imageType': 'rgb'},
-            ),
-          );
-          uploadedReferences.add(rgbReference);
-          await thermalReference.putData(
-            record.thermalBytes,
-            SettableMetadata(
-              contentType: 'image/jpeg',
-              customMetadata: {'bodySite': partName, 'imageType': 'thermal'},
-            ),
-          );
-          uploadedReferences.add(thermalReference);
-          final imageUrls = await Future.wait([
-            rgbReference.getDownloadURL(),
-            thermalReference.getDownloadURL(),
-          ]);
-
-          final fhirObservation = FhirWoundObservation(
-            subject: widget.patient,
-            bodySite: partName,
-            bradenScore: widget.patient.bradenScore,
-            features: record.features,
-            woundTemp: record.woundTemp,
-            referenceTemp: record.referenceTemp,
-            captureTime: record.captureTime,
-          );
-          final rgbMedia = FhirMedia(
-            subject: widget.patient,
-            url: imageUrls[0],
-            title: 'RGB Optical Image',
-            bodySite: partName,
-            captureTime: record.captureTime,
-          );
-          final thermalMedia = FhirMedia(
-            subject: widget.patient,
-            url: imageUrls[1],
-            title: 'Thermal Infrared Image',
-            bodySite: partName,
-            captureTime: record.captureTime,
-          );
-          final tempObservation = FhirTemperatureObservation(
-            subject: widget.patient,
-            temperature: record.woundTemp,
-            bodySite: partName,
-            captureTime: record.captureTime,
-          );
-          Map<String, dynamic> bundleJson = {
-            "resourceType": "Bundle",
-            "type": "collection",
-            "timestamp": FieldValue.serverTimestamp(),
-            "effectiveDateTime": record.captureTime.toUtc().toIso8601String(),
-            "bodySite": {"text": partName},
-            "entry": [
-              {"resource": fhirObservation.toJson()},
-              {"resource": tempObservation.toJson()},
-              {"resource": rgbMedia.toJson()},
-              {"resource": thermalMedia.toJson()},
-            ],
-          };
-
-          await firestore
-              .collection('patients')
-              .doc(widget.patientDocId)
-              .collection('observations')
-              .add(bundleJson)
-              .timeout(const Duration(seconds: 10));
-        } catch (_) {
-          for (final reference in uploadedReferences) {
-            try {
-              await reference.delete();
-            } on FirebaseException catch (cleanupError) {
-              if (cleanupError.code != 'object-not-found') {
-                debugPrint('無法清理未完成上傳的影像: $cleanupError');
-              }
-            }
+      }).toList();
+      await WoundUploadService(
+        repository: const FirebaseWoundUploadRepository(),
+      ).uploadRecords(
+        uid: uid,
+        patientDocId: widget.patientDocId,
+        records: records,
+        onRecordUploaded: (bodySite) {
+          completedSites.add(bodySite);
+          if (mounted) {
+            setState(() => _capturedWounds.remove(bodySite));
           }
-          rethrow;
-        }
-      }
+        },
+      );
       if (!mounted) return;
       Navigator.pop(context);
       Navigator.pop(context);
@@ -3636,7 +3610,11 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
           : '上傳失敗: $e';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(errorMessage),
+          content: Text(
+            completedSites.isEmpty
+                ? errorMessage
+                : '$errorMessage（已完成：${completedSites.join('、')}；重試只會上傳未完成部位。）',
+          ),
           backgroundColor: Colors.redAccent,
         ),
       );
@@ -3778,6 +3756,15 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
         child: StreamBuilder<QuerySnapshot>(
           stream: _woundsStream,
           builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              debugPrint('載入傷口部位紀錄失敗: ${snapshot.error}');
+              return const Center(
+                child: Text(
+                  '傷口紀錄讀取失敗，請檢查網路後重新開啟頁面。',
+                  style: TextStyle(color: Colors.redAccent),
+                ),
+              );
+            }
             Set<String> existingWounds = {};
             if (snapshot.hasData) {
               for (var doc in snapshot.data!.docs) {

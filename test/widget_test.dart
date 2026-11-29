@@ -13,6 +13,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:wound_care_app2/data/patient_repository.dart';
+import 'package:wound_care_app2/data/wound_upload.dart';
+import 'package:wound_care_app2/data/wound_upload_repository.dart';
+import 'package:wound_care_app2/data/wound_upload_service.dart';
 import 'package:wound_care_app2/main.dart';
 import 'package:wound_care_app2/models/patient.dart';
 
@@ -21,6 +24,35 @@ class _EmptyPatientRepository implements PatientRepository {
 
   @override
   Stream<List<PatientRecord>> watchPatients() => Stream.value(const []);
+
+  @override
+  Future<void> addPatient(Patient patient) async {}
+
+  @override
+  Future<void> deletePatient(String documentId) async {}
+}
+
+class _ErrorPatientRepository implements PatientRepository {
+  const _ErrorPatientRepository();
+
+  @override
+  Stream<List<PatientRecord>> watchPatients() =>
+      Stream.error(Exception('Firestore unavailable'));
+
+  @override
+  Future<void> addPatient(Patient patient) async {}
+
+  @override
+  Future<void> deletePatient(String documentId) async {}
+}
+
+class _PatientRepositoryWithPatients implements PatientRepository {
+  const _PatientRepositoryWithPatients(this.records);
+
+  final List<PatientRecord> records;
+
+  @override
+  Stream<List<PatientRecord>> watchPatients() => Stream.value(records);
 
   @override
   Future<void> addPatient(Patient patient) async {}
@@ -43,6 +75,37 @@ class _RecordingPatientRepository implements PatientRepository {
   @override
   Future<void> deletePatient(String documentId) async {}
 }
+
+class _FakeWoundUploadRepository implements WoundUploadRepository {
+  final List<String> attemptedSites = [];
+  final List<String> uploadedSites = [];
+  String? failOnBodySite;
+
+  @override
+  Future<void> uploadRecord({
+    required String uid,
+    required String patientDocId,
+    required String uploadId,
+    required WoundUploadRecord record,
+  }) async {
+    attemptedSites.add(record.bodySite);
+    if (record.bodySite == failOnBodySite) {
+      throw StateError('Upload failed for ${record.bodySite}');
+    }
+    uploadedSites.add(record.bodySite);
+  }
+}
+
+WoundUploadRecord _woundUploadRecord(String bodySite) => WoundUploadRecord(
+  bodySite: bodySite,
+  rgbBytes: Uint8List(0),
+  thermalBytes: Uint8List(0),
+  buildBundle: ({required rgbUrl, required thermalUrl}) => {
+    'bodySite': bodySite,
+    'rgbUrl': rgbUrl,
+    'thermalUrl': thermalUrl,
+  },
+);
 
 class _FakeThermalFrame implements ThermalFrame {
   const _FakeThermalFrame(this.previewBytes);
@@ -92,6 +155,42 @@ void main() {
 
     expect(find.text('傷口預警管理系統'), findsOneWidget);
     expect(find.text('目前無病患資料'), findsOneWidget);
+  });
+
+  testWidgets('shows a read error instead of an empty patient list', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(
+      const WoundCareApp(patientRepository: _ErrorPatientRepository()),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('病患資料讀取失敗，請檢查網路後重試。'), findsOneWidget);
+    expect(find.text('目前無病患資料'), findsNothing);
+  });
+
+  testWidgets('shows a missing Braden score as unassessed', (
+    WidgetTester tester,
+  ) async {
+    const patient = Patient(
+      bedNumber: '301-A',
+      name: '舊資料病患',
+      id: 'legacy-001',
+      gender: '女',
+      age: 70,
+      bradenScore: null,
+    );
+    await tester.pumpWidget(
+      WoundCareApp(
+        patientRepository: _PatientRepositoryWithPatients([
+          PatientRecord(documentId: 'patient-1', patient: patient),
+        ]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Braden: 未評估'), findsOneWidget);
+    expect(find.text('Braden: 23分'), findsNothing);
   });
 
   testWidgets('updates the selected thermal point when the image is tapped', (
@@ -261,6 +360,76 @@ void main() {
       'patient_images/anonymous-uid/patient-doc/upload-1',
     );
   });
+
+  test(
+    'uploads wound records sequentially and reports each completion',
+    () async {
+      final repository = _FakeWoundUploadRepository();
+      final completedSites = <String>[];
+      final uploadService = WoundUploadService(repository: repository);
+
+      await uploadService.uploadRecords(
+        uid: 'user-1',
+        patientDocId: 'patient-1',
+        records: [_woundUploadRecord('site-a'), _woundUploadRecord('site-b')],
+        onRecordUploaded: completedSites.add,
+      );
+
+      expect(repository.attemptedSites, ['site-a', 'site-b']);
+      expect(repository.uploadedSites, ['site-a', 'site-b']);
+      expect(completedSites, ['site-a', 'site-b']);
+    },
+  );
+
+  test(
+    'retries only wound records that were not successfully uploaded',
+    () async {
+      final repository = _FakeWoundUploadRepository()
+        ..failOnBodySite = 'site-b';
+      final uploadService = WoundUploadService(repository: repository);
+      final pendingRecords = [
+        _woundUploadRecord('site-a'),
+        _woundUploadRecord('site-b'),
+        _woundUploadRecord('site-c'),
+      ];
+
+      await expectLater(
+        uploadService.uploadRecords(
+          uid: 'user-1',
+          patientDocId: 'patient-1',
+          records: List.of(pendingRecords),
+          onRecordUploaded: (bodySite) => pendingRecords.removeWhere(
+            (record) => record.bodySite == bodySite,
+          ),
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(repository.attemptedSites, ['site-a', 'site-b']);
+      expect(pendingRecords.map((record) => record.bodySite), [
+        'site-b',
+        'site-c',
+      ]);
+
+      repository.failOnBodySite = null;
+      await uploadService.uploadRecords(
+        uid: 'user-1',
+        patientDocId: 'patient-1',
+        records: List.of(pendingRecords),
+        onRecordUploaded: (bodySite) =>
+            pendingRecords.removeWhere((record) => record.bodySite == bodySite),
+      );
+
+      expect(repository.attemptedSites, [
+        'site-a',
+        'site-b',
+        'site-b',
+        'site-c',
+      ]);
+      expect(pendingRecords, isEmpty);
+      expect(repository.uploadedSites, ['site-a', 'site-b', 'site-c']);
+    },
+  );
 
   test('serializes Storage-backed FHIR media without embedding image data', () {
     const patient = Patient(
@@ -437,6 +606,51 @@ void main() {
       Patient.fromJson({'name': 'Legacy Patient'}).bradenSubscaleScores,
       isNull,
     );
+  });
+
+  test('does not assign a low-risk Braden score to legacy patient data', () {
+    final patient = Patient.fromJson({'name': 'Legacy Patient'});
+
+    expect(patient.bradenScore, isNull);
+    expect(patient.toJson().containsKey('bradenScore'), isFalse);
+  });
+
+  test('treats malformed and out-of-range Braden scores as unassessed', () {
+    for (final value in [
+      null,
+      'invalid',
+      5,
+      18.5,
+      24,
+      double.nan,
+      double.infinity,
+    ]) {
+      expect(
+        Patient.fromJson({'bradenScore': value}).bradenScore,
+        isNull,
+        reason: 'Expected $value to be treated as unassessed.',
+      );
+    }
+
+    expect(Patient.fromJson({'bradenScore': '18'}).bradenScore, 18);
+  });
+
+  test('uses safe defaults for patient fields with unexpected types', () {
+    final patient = Patient.fromJson({
+      'bedNumber': 301,
+      'name': null,
+      'id': ['MRN-14'],
+      'gender': false,
+      'age': double.nan,
+      'bradenSubscaleScores': {'sensory': double.infinity},
+    });
+
+    expect(patient.bedNumber, '');
+    expect(patient.name, '');
+    expect(patient.id, '');
+    expect(patient.gender, '男');
+    expect(patient.age, 0);
+    expect(patient.bradenSubscaleScores, isEmpty);
   });
 
   testWidgets('shows an error for an out-of-range direct Braden score', (
