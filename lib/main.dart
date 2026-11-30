@@ -18,6 +18,7 @@ import 'models/patient.dart';
 import 'models/wound_assessment.dart';
 import 'models/wound_image_asset.dart';
 import 'services/fhir/fhir.dart';
+import 'services/patient_handoff_summary.dart';
 
 export 'data/wound_upload.dart' show patientImageStorageDirectory;
 export 'models/braden_scale_result.dart';
@@ -889,9 +890,9 @@ class _PatientListPageState extends State<PatientListPage> {
     final bedController = TextEditingController();
     final nameController = TextEditingController();
     final idController = TextEditingController();
-    final ageController = TextEditingController();
     String selectedGender = '男';
     DateTime? birthDate;
+    bool birthDateRequiredError = false;
     BradenScaleResult? bradenResult;
     bool bradenRequiredError = false;
     showDialog(
@@ -922,41 +923,56 @@ class _PatientListPageState extends State<PatientListPage> {
                   decoration: const InputDecoration(labelText: '病歷號'),
                 ),
                 const SizedBox(height: 8),
-                StatefulBuilder(
-                  builder: (context, setBirthDateState) => OutlinedButton.icon(
-                    onPressed: () async {
-                      final selected = await showDatePicker(
-                        context: context,
-                        initialDate:
-                            birthDate ??
-                            DateTime.now().subtract(
-                              const Duration(days: 365 * 30),
-                            ),
-                        firstDate: DateTime(1900),
-                        lastDate: DateTime.now(),
-                      );
-                      if (selected != null) {
-                        setBirthDateState(() => birthDate = selected);
-                      }
-                    },
-                    icon: const Icon(Icons.calendar_month),
-                    label: Text(
-                      birthDate == null
-                          ? '選擇出生日期（FHIR 必填）'
-                          : '出生日期：${birthDate!.toIso8601String().substring(0, 10)}',
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        final selected = await showDatePicker(
+                          context: context,
+                          initialDate:
+                              birthDate ??
+                              DateTime.now().subtract(
+                                const Duration(days: 365 * 30),
+                              ),
+                          firstDate: DateTime(1900),
+                          lastDate: DateTime.now(),
+                        );
+                        if (selected != null) {
+                          setDialogState(() {
+                            birthDate = selected;
+                            birthDateRequiredError = false;
+                          });
+                        }
+                      },
+                      icon: const Icon(Icons.calendar_month),
+                      label: Text(
+                        birthDate == null
+                            ? '選擇出生日期（FHIR 必填）'
+                            : '出生日期：${birthDate!.toIso8601String().substring(0, 10)}',
+                      ),
                     ),
-                  ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 12, bottom: 8),
+                      child: Text(
+                        birthDate == null
+                            ? '選擇生日後會自動計算年齡'
+                            : '目前年齡：${calculateAge(birthDate!)} 歲',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                    ),
+                    if (birthDateRequiredError)
+                      const Padding(
+                        padding: EdgeInsets.only(left: 12, bottom: 8),
+                        child: Text(
+                          '請選擇出生日期，TW Core Patient 要求此欄位。',
+                          style: TextStyle(color: Colors.redAccent),
+                        ),
+                      ),
+                  ],
                 ),
                 Row(
                   children: [
-                    Expanded(
-                      child: TextField(
-                        controller: ageController,
-                        decoration: const InputDecoration(labelText: '年齡'),
-                        keyboardType: TextInputType.number,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
                     DropdownButton<String>(
                       value: selectedGender,
                       items: ['男', '女']
@@ -1079,12 +1095,7 @@ class _PatientListPageState extends State<PatientListPage> {
                   return;
                 }
                 if (birthDate == null) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('請選擇出生日期，TW Core Patient 要求此欄位。'),
-                      backgroundColor: Colors.orange,
-                    ),
-                  );
+                  setDialogState(() => birthDateRequiredError = true);
                   return;
                 }
                 if (bradenResult == null) {
@@ -1096,7 +1107,7 @@ class _PatientListPageState extends State<PatientListPage> {
                   name: nameController.text,
                   id: idController.text,
                   gender: selectedGender,
-                  age: int.tryParse(ageController.text) ?? 0,
+                  age: calculateAge(birthDate!),
                   birthDate: birthDate!.toIso8601String().substring(0, 10),
                   bradenScore: bradenResult!.totalScore.toDouble(),
                   bradenSubscaleScores: bradenResult!.subscaleScores,
@@ -1319,7 +1330,7 @@ class _PatientListPageState extends State<PatientListPage> {
                                         ),
                                         const SizedBox(width: 6),
                                         Text(
-                                          '${p.gender} / ${p.age}歲',
+                                          '${p.gender} / ${p.displayAge}歲',
                                           style: const TextStyle(
                                             color: Colors.grey,
                                             fontSize: 13,
@@ -1335,6 +1346,13 @@ class _PatientListPageState extends State<PatientListPage> {
                                         fontSize: 13,
                                       ),
                                       overflow: TextOverflow.ellipsis,
+                                    ),
+                                    Text(
+                                      '生日: ${p.birthDate ?? '未登錄'}',
+                                      style: const TextStyle(
+                                        color: Colors.white60,
+                                        fontSize: 12,
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -2112,6 +2130,73 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
     }
   }
 
+  Future<void> _showHandoffSummary() async {
+    try {
+      final querySnapshot = await FirebaseFirestore.instance
+          .collection('patients')
+          .doc(widget.patientDocId)
+          .collection('observations')
+          .get();
+      final records = querySnapshot.docs.map((document) {
+        final data = document.data();
+        final timestamp = data['timestamp'];
+        return <String, dynamic>{
+          ...data,
+          if (timestamp is Timestamp)
+            'timestamp': timestamp.toDate().toIso8601String(),
+        };
+      }).toList();
+      final summary = PatientHandoffSummary.generate(
+        patient: widget.patient,
+        woundRecords: records,
+      );
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('傷口照護交班摘要'),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 420,
+            child: SingleChildScrollView(
+              child: SelectableText(
+                summary,
+                style: const TextStyle(height: 1.5),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('關閉'),
+            ),
+            FilledButton.icon(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: summary));
+                if (!mounted || !dialogContext.mounted) return;
+                Navigator.pop(dialogContext);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('交班摘要已複製到剪貼簿')),
+                );
+              },
+              icon: const Icon(Icons.copy),
+              label: const Text('複製摘要'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('產生交班摘要失敗：$error'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -2120,6 +2205,13 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
           '${widget.patient.name} - 歷程時間軸',
           style: const TextStyle(fontSize: 18),
         ),
+        actions: [
+          IconButton(
+            tooltip: '產生交班摘要',
+            onPressed: _showHandoffSummary,
+            icon: const Icon(Icons.assignment_outlined),
+          ),
+        ],
       ),
       body: SafeArea(
         child: Center(
@@ -2135,17 +2227,29 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                     horizontal: 16,
                   ),
                   color: const Color(0xFF1E1E1E),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  child: Column(
                     children: [
-                      _infoItem(Icons.hotel, '床號', widget.patient.bedNumber),
-                      _infoItem(Icons.badge, '病歷號', widget.patient.id),
-                      _infoItem(
-                        Icons.analytics,
-                        'Braden',
-                        widget.patient.bradenScore == null
-                            ? '未評估'
-                            : '${widget.patient.bradenScore!.toInt()}分',
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceAround,
+                        children: [
+                          _infoItem(Icons.hotel, '床號', widget.patient.bedNumber),
+                          _infoItem(Icons.badge, '病歷號', widget.patient.id),
+                          _infoItem(
+                            Icons.analytics,
+                            'Braden',
+                            widget.patient.bradenScore == null
+                                ? '未評估'
+                                : '${widget.patient.bradenScore!.toInt()}分',
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '年齡 ${widget.patient.displayAge} 歲  ·  出生日期 ${widget.patient.birthDate ?? '未登錄'}',
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 13,
+                        ),
                       ),
                     ],
                   ),
@@ -3805,19 +3909,18 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
     }
   }
 
-  Widget _viewButton(String label, IconData icon, bool viewState) =>
-      ElevatedButton.icon(
-        onPressed: () => setState(() => isBackView = viewState),
-        icon: Icon(icon, size: 18),
-        label: Text(label, style: const TextStyle(fontSize: 14)),
-        style: ElevatedButton.styleFrom(
-          backgroundColor: isBackView == viewState
-              ? Colors.blueAccent
-              : const Color(0xFF2C2C2C),
-          foregroundColor: Colors.white,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        ),
-      );
+  Widget _locationLegend(Color color, String label) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Container(
+        width: 12,
+        height: 12,
+        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+      ),
+      const SizedBox(width: 6),
+      Text(label, style: const TextStyle(color: Colors.white70, fontSize: 12)),
+    ],
+  );
 
   List<Widget> _buildBackDots(BuildContext context, Set<String> existing) => [
     _point(context, 0.73, 0.12, '後腦勺 (Back of Head)', existing),
@@ -3871,55 +3974,69 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
       dotIcon = Icons.add;
     }
 
+    final statusLabel = isJustCaptured
+        ? '本次已暫存'
+        : isHistoricallyRecorded
+        ? '有歷史紀錄'
+        : '尚未拍攝';
     return Align(
       alignment: Alignment((xPercent * 2) - 1, (yPercent * 2) - 1),
-      child: GestureDetector(
-        onTap: () async {
-          if (isJustCaptured) {
-            messenger.showSnackBar(
-              const SnackBar(
-                content: Text(
-                  '✅ 已在本次暫存清單中，若需重拍請先上傳後再新增',
-                  style: TextStyle(fontSize: 14),
-                ),
-              ),
-            );
-          } else {
-            final WoundPhotoRecord? result = await Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) => WoundCaptureWizardPage(
-                  patient: widget.patient,
-                  partName: name,
-                ),
-              ),
-            );
-            if (result != null && mounted) {
-              setState(() {
-                _capturedWounds[name] = result;
-              });
-              messenger.showSnackBar(
-                const SnackBar(
-                  content: Text(
-                    '✅ 評估已暫存，請繼續標記或點擊上傳',
-                    style: TextStyle(fontSize: 14),
+      child: Tooltip(
+        message: '$name · $statusLabel',
+        child: Semantics(
+          button: true,
+          label: '$name，$statusLabel',
+          child: GestureDetector(
+            onTap: () async {
+              if (isJustCaptured) {
+                messenger.showSnackBar(
+                  const SnackBar(
+                    content: Text(
+                      '✅ 已在本次暫存清單中，若需重拍請先上傳後再新增',
+                      style: TextStyle(fontSize: 14),
+                    ),
                   ),
-                  backgroundColor: Colors.green,
-                ),
-              );
-            }
-          }
-        },
-        child: Container(
-          width: 36,
-          height: 36,
-          decoration: BoxDecoration(
-            color: dotColor,
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white, width: 2),
-            boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 4)],
+                );
+              } else {
+                final WoundPhotoRecord? result = await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (context) => WoundCaptureWizardPage(
+                      patient: widget.patient,
+                      partName: name,
+                    ),
+                  ),
+                );
+                if (result != null && mounted) {
+                  setState(() {
+                    _capturedWounds[name] = result;
+                  });
+                  messenger.showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        '✅ 評估已暫存，請繼續標記或點擊上傳',
+                        style: TextStyle(fontSize: 14),
+                      ),
+                      backgroundColor: Colors.green,
+                    ),
+                  );
+                }
+              }
+            },
+            child: Container(
+            width: 38,
+            height: 38,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white, width: 2),
+                boxShadow: const [
+                  BoxShadow(color: Colors.black45, blurRadius: 4),
+                ],
+              ),
+              child: Icon(dotIcon, size: 20, color: Colors.white),
+            ),
           ),
-          child: Icon(dotIcon, size: 20, color: Colors.white),
         ),
       ),
     );
@@ -3927,8 +4044,6 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
 
   @override
   Widget build(BuildContext context) {
-    bool isLandscape =
-        MediaQuery.of(context).orientation == Orientation.landscape;
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -3954,47 +4069,107 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
               for (var doc in snapshot.data!.docs) {
                 var data = doc.data() as Map<String, dynamic>;
                 if (data['bodySite'] != null &&
-                    data['bodySite']['text'] != null) {
-                  existingWounds.add(data['bodySite']['text']);
+                      data['bodySite'] is Map &&
+                      data['bodySite']['text'] is String) {
+                    existingWounds.add(data['bodySite']['text'] as String);
                 }
               }
             }
 
             return SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
               physics: const AlwaysScrollableScrollPhysics(),
               child: Column(
                 children: [
-                  const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      _viewButton('背面觀', Icons.person_search, true),
-                      const SizedBox(width: 16),
-                      _viewButton('正面觀', Icons.person, false),
-                    ],
+                    Card(
+                      margin: EdgeInsets.zero,
+                      child: Padding(
+                        padding: const EdgeInsets.all(14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${widget.patient.name} · 床號 ${widget.patient.bedNumber.isEmpty ? '未登錄' : widget.patient.bedNumber}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '選擇身體標記點開始拍攝；目前有 ${_capturedWounds.length} 個部位已暫存，${existingWounds.length} 個部位有歷史紀錄。',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                   ),
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      '🔴 未拍攝   🟡 歷史需追蹤   🟢 本次已拍攝',
-                      style: TextStyle(color: Colors.white70, fontSize: 13),
+                    const SizedBox(height: 12),
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment(
+                          value: true,
+                          icon: Icon(Icons.accessibility_new),
+                          label: Text('背面'),
+                        ),
+                        ButtonSegment(
+                          value: false,
+                          icon: Icon(Icons.accessibility),
+                          label: Text('正面'),
+                        ),
+                      ],
+                      selected: {isBackView},
+                      onSelectionChanged: (selection) {
+                        setState(() => isBackView = selection.first);
+                      },
+                      expandedInsets: EdgeInsets.zero,
                     ),
-                  ),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 14,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        _locationLegend(Colors.redAccent, '尚未拍攝'),
+                        _locationLegend(Colors.amberAccent, '有歷史紀錄'),
+                        _locationLegend(Colors.greenAccent, '本次已暫存'),
+                      ],
+                    ),
+                    if (_capturedWounds.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        height: 40,
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          children: [
+                            for (final site in _capturedWounds.keys)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: Chip(
+                                  avatar: const Icon(
+                                    Icons.check_circle,
+                                    color: Colors.greenAccent,
+                                    size: 18,
+                                  ),
+                                  label: Text(site),
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                              ),
+                          ],
+                        ),
+                    ),
+                    ],
 
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      double maxWidth = constraints.maxWidth;
-                      double containerWidth;
-                      if (maxWidth > 600) {
-                        double screenHeight = MediaQuery.of(
-                          context,
-                        ).size.height;
-                        containerWidth = (screenHeight * 0.65) * (350 / 600);
-                      } else {
-                        containerWidth = isLandscape
-                            ? 180
-                            : (maxWidth > 380 ? 380 : maxWidth * 0.92);
-                      }
+                        final containerWidth = constraints.maxWidth
+                            .clamp(220.0, 380.0)
+                            .toDouble();
                       double containerHeight = containerWidth * (600 / 350);
 
                       return Center(
@@ -4018,7 +4193,7 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
                                       : 'assets/images/body_front.png.jpg',
                                   width: containerWidth,
                                   height: containerHeight,
-                                  fit: BoxFit.fill,
+                                  fit: BoxFit.contain,
                                   errorBuilder: (c, e, s) =>
                                       const Center(child: Text("找不到圖片")),
                                 ),
@@ -4033,34 +4208,40 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
                       );
                     },
                   ),
-                  const SizedBox(height: 150),
                 ],
               ),
             );
           },
         ),
       ),
-      floatingActionButton: Column(
-        mainAxisAlignment: MainAxisAlignment.end,
-        children: [
-          FloatingActionButton.extended(
-            heroTag: 'export_json',
-            onPressed: _exportFHIRJson,
-            icon: const Icon(Icons.data_object, size: 20),
-            label: const Text('匯出 JSON', style: TextStyle(fontSize: 15)),
-            backgroundColor: Colors.indigoAccent,
-            foregroundColor: Colors.white,
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          decoration: const BoxDecoration(
+            color: Color(0xFF1E1E1E),
+            border: Border(top: BorderSide(color: Colors.white12)),
           ),
-          const SizedBox(height: 12),
-          FloatingActionButton.extended(
-            heroTag: 'upload_db',
-            onPressed: _uploadAllToHospitalSystem,
-            icon: const Icon(Icons.cloud_upload, size: 20),
-            label: const Text('上傳 FHIR 病歷', style: TextStyle(fontSize: 15)),
-            backgroundColor: Colors.green,
-            foregroundColor: Colors.white,
+          child: Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _exportFHIRJson,
+                  icon: const Icon(Icons.data_object),
+                  label: const Text('匯出 JSON'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _uploadAllToHospitalSystem,
+                  icon: const Icon(Icons.cloud_upload),
+                  label: const Text('上傳紀錄'),
+                ),
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

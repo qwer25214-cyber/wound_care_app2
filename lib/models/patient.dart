@@ -19,6 +19,18 @@ class Patient {
     this.bradenSubscaleScores,
   });
 
+  int? ageOn(DateTime date) {
+    final dateOfBirth = birthDate;
+    if (dateOfBirth == null) return null;
+    final validDateOfBirth = _parseBirthDate(dateOfBirth);
+    if (validDateOfBirth == null) return null;
+    final parsed = DateTime.parse(validDateOfBirth);
+    if (parsed.isAfter(date)) return null;
+    return calculateAge(parsed, onDate: date);
+  }
+
+  int get displayAge => ageOn(DateTime.now()) ?? age;
+
   Map<String, dynamic> toJson() => {
     'bedNumber': bedNumber,
     'name': name,
@@ -43,6 +55,16 @@ class Patient {
       json['bradenSubscaleScores'],
     ),
   );
+}
+
+int calculateAge(DateTime birthDate, {DateTime? onDate}) {
+  final date = onDate ?? DateTime.now();
+  var years = date.year - birthDate.year;
+  if (date.month < birthDate.month ||
+      (date.month == birthDate.month && date.day < birthDate.day)) {
+    years--;
+  }
+  return years;
 }
 
 String _stringOrDefault(dynamic value, {String fallback = ''}) =>

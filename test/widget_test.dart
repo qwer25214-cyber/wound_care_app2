@@ -178,6 +178,7 @@ void main() {
       id: 'legacy-001',
       gender: '女',
       age: 70,
+      birthDate: '1956-05-12',
       bradenScore: null,
     );
     await tester.pumpWidget(
@@ -191,6 +192,8 @@ void main() {
 
     expect(find.text('Braden: 未評估'), findsOneWidget);
     expect(find.text('Braden: 23分'), findsNothing);
+    expect(find.text('生日: 1956-05-12'), findsOneWidget);
+    expect(find.textContaining('歲'), findsOneWidget);
   });
 
   testWidgets('updates the selected thermal point when the image is tapped', (
@@ -582,6 +585,31 @@ void main() {
     expect(BradenScaleResult.fromScore(9).riskLevel, 'Severe Risk');
   });
 
+  test(
+    'calculates age from birth date and keeps legacy age when DOB is absent',
+    () {
+      final patient = Patient.fromJson({'age': 99, 'birthDate': '2000-03-10'});
+
+      expect(patient.ageOn(DateTime(2026, 3, 9)), 25);
+      expect(patient.ageOn(DateTime(2026, 3, 10)), 26);
+      expect(patient.displayAge, patient.ageOn(DateTime.now()));
+
+      final legacyPatient = Patient.fromJson({'age': 70});
+      expect(legacyPatient.displayAge, 70);
+      expect(legacyPatient.birthDate, isNull);
+    },
+  );
+
+  test('rejects invalid birth dates when loading patient records', () {
+    for (final value in ['2026-02-30', 'not-a-date', 20200101]) {
+      expect(
+        Patient.fromJson({'birthDate': value}).birthDate,
+        isNull,
+        reason: 'Expected $value to be rejected.',
+      );
+    }
+  });
+
   test('round-trips optional Braden subscale scores on Patient', () {
     const patient = Patient(
       bedNumber: '301-A',
@@ -709,10 +737,18 @@ void main() {
 
     await tester.enterText(find.byType(TextField).at(2), 'Test Patient');
     await tester.enterText(find.byType(TextField).at(3), 'MRN-14');
+    tester.testTextInput.hide();
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('確認登錄'));
+    await tester.tap(find.text('確認登錄'));
+    await tester.pumpAndSettle();
+    expect(find.text('請選擇出生日期，TW Core Patient 要求此欄位。'), findsOneWidget);
+
     await tester.tap(find.text('選擇出生日期（FHIR 必填）'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();
+    expect(find.textContaining('出生日期：'), findsOneWidget);
     await tester.tap(find.text('確認登錄'));
     await tester.pumpAndSettle();
     expect(
@@ -720,6 +756,7 @@ void main() {
       findsOneWidget,
     );
 
+    await tester.ensureVisible(find.text('Assess Braden Scale'));
     await tester.tap(find.text('Assess Braden Scale'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Direct Score'));
@@ -737,5 +774,6 @@ void main() {
     expect(repository.addedPatients, hasLength(1));
     expect(repository.addedPatients.single.bradenScore, 14);
     expect(repository.addedPatients.single.birthDate, isNotNull);
+    expect(repository.addedPatients.single.age, greaterThan(0));
   });
 }
