@@ -23,6 +23,7 @@ final _patientRecord = PatientRecord(
     id: 'MRN-123',
     gender: '女',
     age: 70,
+    birthDate: '1956-05-12',
     bradenScore: 17,
   ),
 );
@@ -145,8 +146,11 @@ void main() {
                   entry['resource']['code']['coding'][0]['code'] == '39135-9',
             )['resource']
             as Map;
+    final patient = resources['Patient']!;
 
     expect(resources['Condition']!['subject']['reference'], patientReference);
+    expect(patient['identifier'][0]['type']['coding'][0]['code'], 'MR');
+    expect(patient['birthDate'], '1956-05-12');
     expect(woundObservation['subject']['reference'], patientReference);
     expect(woundObservation['focus'][0]['reference'], conditionReference);
     expect(
@@ -288,6 +292,8 @@ void main() {
         patient['identifier'][0]['system'],
         _builder.researchIdentifierSystem,
       );
+      expect(patient['identifier'][0]['type']['coding'][0]['code'], 'RI');
+      expect(patient['birthDate'], '1956-05-12');
       expect(patient.containsKey('name'), isFalse);
       expect(serialized, isNot(contains('MRN-123')));
       expect(serialized, isNot(contains('Research Participant')));
@@ -314,22 +320,26 @@ void main() {
   });
 
   test('omits the optional thermal component when no delta is available', () {
-    final entries = _buildBundle(
-      woundAssessment: WoundAssessment(
-        bodySite: _assessment.bodySite,
-        icd10CmCode: _assessment.icd10CmCode,
-        stage: _assessment.stage,
-        lengthCm: _assessment.lengthCm,
-        widthCm: _assessment.widthCm,
-        depthCm: _assessment.depthCm,
-        effectiveDateTime: _assessment.effectiveDateTime,
-      ),
-    )['entry']! as List;
-    final woundObservation = entries.cast<Map>().firstWhere(
-      (entry) =>
-          entry['resource']['resourceType'] == 'Observation' &&
-          entry['resource']['code']['coding'][0]['code'] == '39135-9',
-    )['resource'] as Map;
+    final entries =
+        _buildBundle(
+              woundAssessment: WoundAssessment(
+                bodySite: _assessment.bodySite,
+                icd10CmCode: _assessment.icd10CmCode,
+                stage: _assessment.stage,
+                lengthCm: _assessment.lengthCm,
+                widthCm: _assessment.widthCm,
+                depthCm: _assessment.depthCm,
+                effectiveDateTime: _assessment.effectiveDateTime,
+              ),
+            )['entry']!
+            as List;
+    final woundObservation =
+        entries.cast<Map>().firstWhere(
+              (entry) =>
+                  entry['resource']['resourceType'] == 'Observation' &&
+                  entry['resource']['code']['coding'][0]['code'] == '39135-9',
+            )['resource']
+            as Map;
 
     expect(woundObservation['component'], hasLength(3));
   });
@@ -357,6 +367,31 @@ void main() {
       );
       expect(
         () => _buildBundle(bradenScaleResult: BradenScaleResult.fromScore(17)),
+        throwsArgumentError,
+      );
+      expect(
+        () =>
+            FhirBundleBuilder(
+              patientIdentifierSystem:
+                  'https://hospital.example/identifiers/mrn',
+              researchIdentifierSystem:
+                  'https://research.example/identifiers/subject',
+            ).buildTransactionBundle(
+              patientRecord: PatientRecord(
+                documentId: 'firestore-document-id',
+                patient: const Patient(
+                  bedNumber: '301-A',
+                  name: 'Research Participant',
+                  id: 'MRN-123',
+                  gender: '女',
+                  age: 70,
+                  bradenScore: 17,
+                ),
+              ),
+              bradenScaleResult: _bradenResult,
+              woundAssessment: _assessment,
+              woundImageAssets: _imageAssets(),
+            ),
         throwsArgumentError,
       );
     },

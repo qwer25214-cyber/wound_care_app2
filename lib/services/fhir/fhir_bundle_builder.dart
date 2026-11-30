@@ -141,6 +141,15 @@ class FhirBundleBuilder {
         'FHIR identifier systems and profile URL are required.',
       );
     }
+    if (patient.birthDate == null ||
+        !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(patient.birthDate!) ||
+        DateTime.tryParse(patient.birthDate!) == null) {
+      throw ArgumentError.value(
+        patient.birthDate,
+        'patientRecord.patient.birthDate',
+        'TW Core Patient requires a valid YYYY-MM-DD birthDate.',
+      );
+    }
 
     if (!RegExp(
       r'^L89\.[A-Z0-9]{2,3}$',
@@ -251,6 +260,17 @@ class FhirBundleBuilder {
       'identifier': [
         {
           'use': deIdentifyForResearch ? 'secondary' : 'usual',
+          'type': {
+            'coding': [
+              {
+                'system': 'http://terminology.hl7.org/CodeSystem/v2-0203',
+                'code': deIdentifyForResearch ? 'RI' : 'MR',
+                'display': deIdentifyForResearch
+                    ? 'Resource identifier'
+                    : 'Medical record number',
+              },
+            ],
+          },
           'system': deIdentifyForResearch
               ? researchIdentifierSystem
               : patientIdentifierSystem,
@@ -262,6 +282,7 @@ class FhirBundleBuilder {
           {'text': patient.name},
         ],
       'gender': gender,
+      'birthDate': patient.birthDate,
     };
   }
 

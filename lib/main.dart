@@ -15,6 +15,9 @@ import 'data/wound_upload_service.dart';
 import 'firebase_options.dart';
 import 'models/braden_scale_result.dart';
 import 'models/patient.dart';
+import 'models/wound_assessment.dart';
+import 'models/wound_image_asset.dart';
+import 'services/fhir/fhir.dart';
 
 export 'data/wound_upload.dart' show patientImageStorageDirectory;
 export 'models/braden_scale_result.dart';
@@ -93,9 +96,7 @@ class WoundCareApp extends StatelessWidget {
           elevation: 0,
         ),
         cardColor: const Color(0xFF1E1E1E),
-        dialogTheme: const DialogThemeData(
-          backgroundColor: Color(0xFF1E1E1E),
-        ),
+        dialogTheme: const DialogThemeData(backgroundColor: Color(0xFF1E1E1E)),
         colorScheme: ColorScheme.fromSeed(
           seedColor: Colors.blueAccent,
           brightness: Brightness.dark,
@@ -228,6 +229,11 @@ class WoundFeatureData {
   String exudateAmount = '無 (None)';
   String tissueType = '完整無破損 (Intact skin)';
   String otherFeatures = '無明顯異常 (None)';
+  double lengthCm = 1.0;
+  double widthCm = 1.0;
+  double depthCm = 0.1;
+  String icd10CmCode = '';
+  String bodySiteSnomedCode = '';
 }
 
 class WoundPhotoRecord {
@@ -246,6 +252,20 @@ class WoundPhotoRecord {
     required this.referenceTemp,
     required this.captureTime,
   });
+}
+
+PressureInjuryStage _pressureInjuryStage(String stage) {
+  if (stage.startsWith('第一期')) return PressureInjuryStage.stage1;
+  if (stage.startsWith('第二期')) return PressureInjuryStage.stage2;
+  if (stage.startsWith('第三期')) return PressureInjuryStage.stage3;
+  if (stage.startsWith('第四期')) return PressureInjuryStage.stage4;
+  if (stage.startsWith('無法分期')) {
+    return PressureInjuryStage.unstageable;
+  }
+  if (stage.startsWith('深部組織損傷')) {
+    return PressureInjuryStage.deepTissuePressureInjury;
+  }
+  throw ArgumentError('Unsupported pressure injury stage: $stage');
 }
 
 class FhirMedia {
@@ -871,6 +891,7 @@ class _PatientListPageState extends State<PatientListPage> {
     final idController = TextEditingController();
     final ageController = TextEditingController();
     String selectedGender = '男';
+    DateTime? birthDate;
     BradenScaleResult? bradenResult;
     bool bradenRequiredError = false;
     showDialog(
@@ -899,6 +920,32 @@ class _PatientListPageState extends State<PatientListPage> {
                 TextField(
                   controller: idController,
                   decoration: const InputDecoration(labelText: '病歷號'),
+                ),
+                const SizedBox(height: 8),
+                StatefulBuilder(
+                  builder: (context, setBirthDateState) => OutlinedButton.icon(
+                    onPressed: () async {
+                      final selected = await showDatePicker(
+                        context: context,
+                        initialDate:
+                            birthDate ??
+                            DateTime.now().subtract(
+                              const Duration(days: 365 * 30),
+                            ),
+                        firstDate: DateTime(1900),
+                        lastDate: DateTime.now(),
+                      );
+                      if (selected != null) {
+                        setBirthDateState(() => birthDate = selected);
+                      }
+                    },
+                    icon: const Icon(Icons.calendar_month),
+                    label: Text(
+                      birthDate == null
+                          ? '選擇出生日期（FHIR 必填）'
+                          : '出生日期：${birthDate!.toIso8601String().substring(0, 10)}',
+                    ),
+                  ),
                 ),
                 Row(
                   children: [
@@ -1031,6 +1078,15 @@ class _PatientListPageState extends State<PatientListPage> {
                 if (nameController.text.isEmpty || idController.text.isEmpty) {
                   return;
                 }
+                if (birthDate == null) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('請選擇出生日期，TW Core Patient 要求此欄位。'),
+                      backgroundColor: Colors.orange,
+                    ),
+                  );
+                  return;
+                }
                 if (bradenResult == null) {
                   setDialogState(() => bradenRequiredError = true);
                   return;
@@ -1041,6 +1097,7 @@ class _PatientListPageState extends State<PatientListPage> {
                   id: idController.text,
                   gender: selectedGender,
                   age: int.tryParse(ageController.text) ?? 0,
+                  birthDate: birthDate!.toIso8601String().substring(0, 10),
                   bradenScore: bradenResult!.totalScore.toDouble(),
                   bradenSubscaleScores: bradenResult!.subscaleScores,
                 );
@@ -2097,8 +2154,7 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                   child: StreamBuilder<QuerySnapshot>(
                     stream: _historyStream,
                     builder: (context, snapshot) {
-                      if (snapshot.connectionState ==
-                          ConnectionState.waiting) {
+                      if (snapshot.connectionState == ConnectionState.waiting) {
                         return const Center(child: CircularProgressIndicator());
                       }
                       if (snapshot.hasError) {
@@ -2137,7 +2193,7 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                                   _selectedSite,
                             )
                             .toList();
-                              }
+                      }
 
                       // 🌟 時間軸日期分組邏輯
                       Map<String, List<DocumentSnapshot>> groupedByDate = {};
@@ -3113,6 +3169,92 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
           const SizedBox(height: 16),
 
           const Text(
+            '傷口尺寸 (cm)',
+            style: TextStyle(fontSize: 14, color: Colors.lightGreenAccent),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: '長度',
+                    suffixText: 'cm',
+                    filled: true,
+                  ),
+                  onChanged: (value) {
+                    featureData.lengthCm =
+                        double.tryParse(value) ?? featureData.lengthCm;
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: '寬度',
+                    suffixText: 'cm',
+                    filled: true,
+                  ),
+                  onChanged: (value) {
+                    featureData.widthCm =
+                        double.tryParse(value) ?? featureData.widthCm;
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: '深度',
+                    suffixText: 'cm',
+                    filled: true,
+                  ),
+                  onChanged: (value) {
+                    featureData.depthCm =
+                        double.tryParse(value) ?? featureData.depthCm;
+                  },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            '院方確認的臨床代碼',
+            style: TextStyle(fontSize: 14, color: Colors.amberAccent),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            decoration: const InputDecoration(
+              labelText: 'ICD-10-CM L89 子碼',
+              hintText: '例如：L89.623',
+              filled: true,
+            ),
+            onChanged: (value) =>
+                featureData.icd10CmCode = value.trim().toUpperCase(),
+          ),
+          const SizedBox(height: 8),
+          TextField(
+            decoration: const InputDecoration(
+              labelText: '部位 SNOMED CT code',
+              hintText: '由院方臨床字典提供',
+              filled: true,
+            ),
+            keyboardType: TextInputType.number,
+            onChanged: (value) => featureData.bodySiteSnomedCode = value.trim(),
+          ),
+          const SizedBox(height: 16),
+
+          const Text(
             '主要組織型態 (Tissue Type)',
             style: TextStyle(fontSize: 14, color: Colors.lightGreenAccent),
           ),
@@ -3382,49 +3524,96 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
         );
         return;
       }
-      for (var entry in _capturedWounds.entries) {
-        String partName = entry.key;
-        WoundPhotoRecord record = entry.value;
+      final subscaleScores = widget.patient.bradenSubscaleScores;
+      if (subscaleScores == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('FHIR Braden Panel 需要完整六項子分數；請重新進行詳細 Braden 評估。'),
+            backgroundColor: Colors.orange,
+          ),
+        );
+        return;
+      }
 
-        final fhirObservation = FhirWoundObservation(
-          subject: widget.patient,
-          bodySite: partName,
-          bradenScore: bradenScore,
-          features: record.features,
-          woundTemp: record.woundTemp,
-          referenceTemp: record.referenceTemp,
-          captureTime: record.captureTime,
-        );
-        final rgbMedia = FhirMedia(
-          subject: widget.patient,
-          base64Data: base64Encode(record.rgbBytes),
-          title: 'RGB Optical Image',
-          bodySite: partName,
-          captureTime: record.captureTime,
-        );
-        final thermalMedia = FhirMedia(
-          subject: widget.patient,
-          base64Data: base64Encode(record.thermalBytes),
-          title: 'Thermal Infrared Image',
-          bodySite: partName,
-          captureTime: record.captureTime,
-        );
-        final tempObservation = FhirTemperatureObservation(
-          subject: widget.patient,
-          temperature: record.woundTemp,
-          bodySite: partName,
-          captureTime: record.captureTime,
-        );
-        exportList.add({
-          "resourceType": "Bundle",
-          "type": "collection",
-          "entry": [
-            {"resource": fhirObservation.toJson()},
-            {"resource": tempObservation.toJson()},
-            {"resource": rgbMedia.toJson()},
-            {"resource": thermalMedia.toJson()},
-          ],
-        });
+      final bradenResult = BradenScaleResult.fromScore(
+        bradenScore.toInt(),
+        subscaleScores: subscaleScores,
+      );
+      final builder = FhirBundleBuilder(
+        patientIdentifierSystem: 'https://hospital.example/identifiers/mrn',
+        researchIdentifierSystem:
+            'https://research.example/identifiers/subject',
+      );
+      final patientRecord = PatientRecord(
+        documentId: widget.patientDocId,
+        patient: widget.patient,
+      );
+
+      try {
+        for (var entry in _capturedWounds.entries) {
+          final partName = entry.key;
+          final record = entry.value;
+          final features = record.features;
+
+          if (features.icd10CmCode.isEmpty ||
+              !RegExp(r'^L89\.[A-Z0-9]{2,3}$').hasMatch(features.icd10CmCode)) {
+            throw ArgumentError('$partName 缺少院方確認的 ICD-10-CM L89 子碼。');
+          }
+          if (features.bodySiteSnomedCode.isEmpty) {
+            throw ArgumentError('$partName 缺少院方臨床字典提供的部位 SNOMED CT code。');
+          }
+
+          final assessment = WoundAssessment(
+            bodySite: BodySiteCoding(
+              system: 'http://snomed.info/sct',
+              code: features.bodySiteSnomedCode,
+              display: partName,
+            ),
+            icd10CmCode: features.icd10CmCode,
+            stage: _pressureInjuryStage(features.stage),
+            lengthCm: features.lengthCm,
+            widthCm: features.widthCm,
+            depthCm: features.depthCm,
+            deltaTCelsius: record.deltaT,
+            effectiveDateTime: record.captureTime,
+          );
+          final imageAssets = <WoundImageAsset>[
+            WoundImageAsset(
+              modality: WoundImageModality.rgb,
+              bytes: record.rgbBytes,
+              url:
+                  'https://offline.local/wounds/$widget.patientDocId/rgb/${record.captureTime.microsecondsSinceEpoch}',
+              creation: record.captureTime,
+            ),
+            WoundImageAsset(
+              modality: WoundImageModality.thermal,
+              bytes: record.thermalBytes,
+              url:
+                  'https://offline.local/wounds/$widget.patientDocId/thermal/${record.captureTime.microsecondsSinceEpoch}',
+              creation: record.captureTime,
+            ),
+          ];
+
+          exportList.add(
+            builder.buildTransactionBundle(
+              patientRecord: patientRecord,
+              bradenScaleResult: bradenResult,
+              woundAssessment: assessment,
+              woundImageAssets: imageAssets,
+              embedBase64ForOfflineDemo: true,
+            ),
+          );
+        }
+      } catch (error) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('FHIR 匯出失敗：$error'),
+              backgroundColor: Colors.redAccent,
+            ),
+          );
+        }
+        return;
       }
       dialogTitle = '匯出 FHIR JSON (本次暫存紀錄)';
     }
@@ -3525,10 +3714,7 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
           bodySite: partName,
           rgbBytes: record.rgbBytes,
           thermalBytes: record.thermalBytes,
-          buildBundle: ({
-            required String rgbUrl,
-            required String thermalUrl,
-          }) {
+          buildBundle: ({required String rgbUrl, required String thermalUrl}) {
             final fhirObservation = FhirWoundObservation(
               subject: widget.patient,
               bodySite: partName,
@@ -3562,9 +3748,7 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
               "resourceType": "Bundle",
               "type": "collection",
               "timestamp": FieldValue.serverTimestamp(),
-              "effectiveDateTime": record.captureTime
-                  .toUtc()
-                  .toIso8601String(),
+              "effectiveDateTime": record.captureTime.toUtc().toIso8601String(),
               "bodySite": {"text": partName},
               "entry": [
                 {"resource": fhirObservation.toJson()},

@@ -4,6 +4,7 @@ class Patient {
   final String id;
   final String gender;
   final int age;
+  final String? birthDate;
   final double? bradenScore;
   final Map<String, int>? bradenSubscaleScores;
 
@@ -13,6 +14,7 @@ class Patient {
     required this.id,
     required this.gender,
     required this.age,
+    this.birthDate,
     required this.bradenScore,
     this.bradenSubscaleScores,
   });
@@ -23,6 +25,7 @@ class Patient {
     'id': id,
     'gender': gender,
     'age': age,
+    if (birthDate != null) 'birthDate': birthDate,
     if (bradenScore != null) 'bradenScore': bradenScore,
     if (bradenSubscaleScores != null)
       'bradenSubscaleScores': bradenSubscaleScores,
@@ -34,6 +37,7 @@ class Patient {
     id: _stringOrDefault(json['id']),
     gender: _stringOrDefault(json['gender'], fallback: '男'),
     age: _parseAge(json['age']),
+    birthDate: _parseBirthDate(json['birthDate']),
     bradenScore: _parseBradenScore(json['bradenScore']),
     bradenSubscaleScores: _parseBradenSubscaleScores(
       json['bradenSubscaleScores'],
@@ -47,6 +51,21 @@ String _stringOrDefault(dynamic value, {String fallback = ''}) =>
 int _parseAge(dynamic value) {
   if (value is num && value.isFinite) return value.toInt();
   return int.tryParse(value?.toString() ?? '') ?? 0;
+}
+
+String? _parseBirthDate(dynamic value) {
+  if (value is! String) return null;
+  final date = value.trim();
+  if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date)) return null;
+  final parsed = DateTime.tryParse(date);
+  if (parsed == null) return null;
+  final parts = date.split('-');
+  if (parsed.year != int.parse(parts[0]) ||
+      parsed.month != int.parse(parts[1]) ||
+      parsed.day != int.parse(parts[2])) {
+    return null;
+  }
+  return date;
 }
 
 double? _parseBradenScore(dynamic value) {

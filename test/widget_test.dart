@@ -709,6 +709,10 @@ void main() {
 
     await tester.enterText(find.byType(TextField).at(2), 'Test Patient');
     await tester.enterText(find.byType(TextField).at(3), 'MRN-14');
+    await tester.tap(find.text('選擇出生日期（FHIR 必填）'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('確認登錄'));
     await tester.pumpAndSettle();
     expect(
@@ -732,5 +736,6 @@ void main() {
 
     expect(repository.addedPatients, hasLength(1));
     expect(repository.addedPatients.single.bradenScore, 14);
+    expect(repository.addedPatients.single.birthDate, isNotNull);
   });
 }
