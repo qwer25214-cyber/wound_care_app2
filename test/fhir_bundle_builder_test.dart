@@ -394,6 +394,32 @@ void main() {
             ),
         throwsArgumentError,
       );
+      expect(
+        () =>
+            FhirBundleBuilder(
+              patientIdentifierSystem:
+                  'https://hospital.example/identifiers/mrn',
+              researchIdentifierSystem:
+                  'https://research.example/identifiers/subject',
+            ).buildTransactionBundle(
+              patientRecord: PatientRecord(
+                documentId: 'firestore-document-id',
+                patient: const Patient(
+                  bedNumber: '301-A',
+                  name: 'Research Participant',
+                  id: 'MRN-123',
+                  gender: '女',
+                  age: 70,
+                  birthDate: '2026-02-30',
+                  bradenScore: 17,
+                ),
+              ),
+              bradenScaleResult: _bradenResult,
+              woundAssessment: _assessment,
+              woundImageAssets: _imageAssets(),
+            ),
+        throwsArgumentError,
+      );
     },
   );
 }

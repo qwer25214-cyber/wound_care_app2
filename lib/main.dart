@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:http/http.dart' as http;
 import 'package:http/http.dart' show ClientException;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -48,7 +50,6 @@ Future<String> _ensureAnonymousUid() async {
       if (identical(_initialAnonymousAuth, initialAuth)) {
         _initialAnonymousAuth = null;
       }
-      rethrow;
     }
   }
   return _signInAnonymouslyAndGetUid().timeout(const Duration(seconds: 20));
@@ -62,14 +63,12 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   _initialAnonymousAuth = _signInAnonymouslyAndGetUid();
-  unawaited(
-    _initialAnonymousAuth!.then<void>(
-      (_) {},
-      onError: (Object error, StackTrace stackTrace) {
-        debugPrint('Anonymous sign-in failed: $error');
-      },
-    ),
-  );
+  try {
+    await _initialAnonymousAuth!.timeout(const Duration(seconds: 5));
+  } catch (error) {
+    debugPrint('Anonymous sign-in failed or timed out during startup: $error');
+    _initialAnonymousAuth = null;
+  }
   runApp(const WoundCareApp());
 }
 
@@ -89,7 +88,11 @@ class WoundCareApp extends StatelessWidget {
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,
-        fontFamily: 'NotoSansTC',
+        // Web 端改用系統中文字體，避免首次載入下載 11.4 MB 的 NotoSansTC-Variable.ttf
+        fontFamily: kIsWeb ? null : 'NotoSansTC',
+        fontFamilyFallback: kIsWeb
+            ? const ['PingFang TC', 'Microsoft JhengHei', 'Noto Sans TC', 'sans-serif']
+            : null,
         scaffoldBackgroundColor: const Color(0xFF121212),
         appBarTheme: const AppBarTheme(
           backgroundColor: Color(0xFF1E1E1E),
@@ -307,17 +310,22 @@ Future<void> _deleteStoredMediaFromBundle(Map<String, dynamic> bundle) async {
   final entries = bundle['entry'];
   if (entries is! List) return;
 
+  final storageUrls = <String>[];
   for (final entry in entries) {
     if (entry is! Map) continue;
     final resource = entry['resource'];
     if (resource is! Map || resource['resourceType'] != 'Media') continue;
     final content = resource['content'];
     final url = content is Map ? content['url'] : null;
-    if (url is! String ||
-        !url.startsWith('https://firebasestorage.googleapis.com/')) {
-      continue;
+    if (url is String &&
+        url.startsWith('https://firebasestorage.googleapis.com/')) {
+      storageUrls.add(url);
     }
+  }
+  if (storageUrls.isEmpty) return;
 
+  await _ensureAnonymousUid();
+  for (final url in storageUrls) {
     try {
       await FirebaseStorage.instance.refFromURL(url).delete();
     } on FirebaseException catch (error) {
@@ -507,6 +515,22 @@ Color _bradenRiskColorFor(int score) {
   if (score >= 13) return Colors.orange;
   if (score >= 10) return Colors.deepOrange;
   return Colors.red;
+}
+
+Color _deltaTColorFor(double deltaT) {
+  if (deltaT <= -0.1) return Colors.purpleAccent;
+  if (deltaT >= 2.0) return Colors.redAccent;
+  if (deltaT >= 1.0) return Colors.amberAccent;
+  return Colors.greenAccent;
+}
+
+String buildOfflineWoundImageUrl({
+  required String patientDocId,
+  required WoundImageModality modality,
+  required DateTime captureTime,
+}) {
+  final encodedDocId = Uri.encodeComponent(patientDocId);
+  return 'https://offline.local/wounds/$encodedDocId/${modality.name}/${captureTime.microsecondsSinceEpoch}';
 }
 
 enum _BradenInputMode { detailed, direct }
@@ -868,6 +892,285 @@ class _BradenScaleAssessmentSheetState
   }
 }
 
+class _AddPatientDialog extends StatefulWidget {
+  const _AddPatientDialog({required this.repository});
+
+  final PatientRepository repository;
+
+  @override
+  State<_AddPatientDialog> createState() => _AddPatientDialogState();
+}
+
+class _AddPatientDialogState extends State<_AddPatientDialog> {
+  final _bedController = TextEditingController();
+  final _nameController = TextEditingController();
+  final _idController = TextEditingController();
+  String _selectedGender = '男';
+  DateTime? _birthDate;
+  bool _nameRequiredError = false;
+  bool _idRequiredError = false;
+  bool _birthDateRequiredError = false;
+  BradenScaleResult? _bradenResult;
+  bool _bradenRequiredError = false;
+  bool _isSaving = false;
+
+  @override
+  void dispose() {
+    _bedController.dispose();
+    _nameController.dispose();
+    _idController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isSaving) return;
+    final name = _nameController.text.trim();
+    final id = _idController.text.trim();
+    if (name.isEmpty || id.isEmpty) {
+      setState(() {
+        _nameRequiredError = name.isEmpty;
+        _idRequiredError = id.isEmpty;
+      });
+      return;
+    }
+    if (_birthDate == null) {
+      setState(() => _birthDateRequiredError = true);
+      return;
+    }
+    if (_bradenResult == null) {
+      setState(() => _bradenRequiredError = true);
+      return;
+    }
+    setState(() => _isSaving = true);
+    try {
+      final newPatient = Patient(
+        bedNumber: _bedController.text.trim(),
+        name: name,
+        id: id,
+        gender: _selectedGender,
+        age: calculateAge(_birthDate!),
+        birthDate: _birthDate!.toIso8601String().substring(0, 10),
+        bradenScore: _bradenResult!.totalScore.toDouble(),
+        bradenSubscaleScores: _bradenResult!.subscaleScores,
+      );
+      await widget.repository.addPatient(newPatient);
+      if (mounted) Navigator.pop(context);
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.person_add, color: Colors.blueAccent, size: 24),
+          SizedBox(width: 8),
+          Text('登錄新病患', style: TextStyle(fontSize: 18)),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: _bedController,
+              decoration: const InputDecoration(labelText: '床號 (如 301-A)'),
+            ),
+            TextField(
+              controller: _nameController,
+              decoration: InputDecoration(
+                labelText: '病患姓名',
+                errorText: _nameRequiredError ? '請輸入病患姓名' : null,
+              ),
+              onChanged: (_) {
+                if (_nameRequiredError) {
+                  setState(() => _nameRequiredError = false);
+                }
+              },
+            ),
+            TextField(
+              controller: _idController,
+              decoration: InputDecoration(
+                labelText: '病歷號',
+                errorText: _idRequiredError ? '請輸入病歷號' : null,
+              ),
+              onChanged: (_) {
+                if (_idRequiredError) {
+                  setState(() => _idRequiredError = false);
+                }
+              },
+            ),
+            const SizedBox(height: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final selected = await showDatePicker(
+                      context: context,
+                      initialDate:
+                          _birthDate ??
+                          DateTime.now().subtract(
+                            const Duration(days: 365 * 30),
+                          ),
+                      firstDate: DateTime(1900),
+                      lastDate: DateTime.now(),
+                    );
+                    if (selected != null && mounted) {
+                      setState(() {
+                        _birthDate = selected;
+                        _birthDateRequiredError = false;
+                      });
+                    }
+                  },
+                  icon: const Icon(Icons.calendar_month),
+                  label: Text(
+                    _birthDate == null
+                        ? '選擇出生日期（FHIR 必填）'
+                        : '出生日期：${_birthDate!.toIso8601String().substring(0, 10)}',
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(left: 12, bottom: 8),
+                  child: Text(
+                    _birthDate == null
+                        ? '選擇生日後會自動計算年齡'
+                        : '目前年齡：${calculateAge(_birthDate!)} 歲',
+                    style: const TextStyle(color: Colors.white70),
+                  ),
+                ),
+                if (_birthDateRequiredError)
+                  const Padding(
+                    padding: EdgeInsets.only(left: 12, bottom: 8),
+                    child: Text(
+                      '請選擇出生日期，TW Core Patient 要求此欄位。',
+                      style: TextStyle(color: Colors.redAccent),
+                    ),
+                  ),
+              ],
+            ),
+            Row(
+              children: [
+                DropdownButton<String>(
+                  value: _selectedGender,
+                  items: ['男', '女']
+                      .map((v) => DropdownMenuItem(value: v, child: Text(v)))
+                      .toList(),
+                  onChanged: (val) => setState(() => _selectedGender = val!),
+                ),
+              ],
+            ),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Pressure Injury Risk (Braden Scale)',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 10),
+                    if (_bradenResult == null)
+                      Text(
+                        'Not yet assessed',
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            'Total Score: ${_bradenResult!.totalScore}',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _bradenRiskColorFor(
+                                _bradenResult!.totalScore,
+                              ),
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Text(
+                              _bradenResult!.riskLevel,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      height: 56,
+                      child: FilledButton.tonalIcon(
+                        onPressed: () async {
+                          final result =
+                              await showModalBottomSheet<BradenScaleResult>(
+                                context: context,
+                                isScrollControlled: true,
+                                useSafeArea: true,
+                                builder: (_) => BradenScaleAssessmentSheet(
+                                  initialResult: _bradenResult,
+                                ),
+                              );
+                          if (result != null && mounted) {
+                            setState(() {
+                              _bradenResult = result;
+                              _bradenRequiredError = false;
+                            });
+                          }
+                        },
+                        icon: Icon(
+                          _bradenResult == null ? Icons.add : Icons.edit,
+                        ),
+                        label: Text(
+                          _bradenResult == null
+                              ? 'Assess Braden Scale'
+                              : 'Edit Assessment',
+                        ),
+                      ),
+                    ),
+                    if (_bradenRequiredError) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Complete the Braden assessment before registering.',
+                        style: TextStyle(color: Colors.red),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isSaving ? null : () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        ElevatedButton(
+          onPressed: _isSaving ? null : _submit,
+          child: const Text('確認登錄'),
+        ),
+      ],
+    );
+  }
+}
+
 class PatientListPage extends StatefulWidget {
   const PatientListPage({super.key, required this.repository});
 
@@ -887,239 +1190,9 @@ class _PatientListPageState extends State<PatientListPage> {
   }
 
   void _showAddPatientDialog() {
-    final bedController = TextEditingController();
-    final nameController = TextEditingController();
-    final idController = TextEditingController();
-    String selectedGender = '男';
-    DateTime? birthDate;
-    bool birthDateRequiredError = false;
-    BradenScaleResult? bradenResult;
-    bool bradenRequiredError = false;
-    showDialog(
+    showDialog<void>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.person_add, color: Colors.blueAccent, size: 24),
-              SizedBox(width: 8),
-              Text('登錄新病患', style: TextStyle(fontSize: 18)),
-            ],
-          ),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: bedController,
-                  decoration: const InputDecoration(labelText: '床號 (如 301-A)'),
-                ),
-                TextField(
-                  controller: nameController,
-                  decoration: const InputDecoration(labelText: '病患姓名'),
-                ),
-                TextField(
-                  controller: idController,
-                  decoration: const InputDecoration(labelText: '病歷號'),
-                ),
-                const SizedBox(height: 8),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        final selected = await showDatePicker(
-                          context: context,
-                          initialDate:
-                              birthDate ??
-                              DateTime.now().subtract(
-                                const Duration(days: 365 * 30),
-                              ),
-                          firstDate: DateTime(1900),
-                          lastDate: DateTime.now(),
-                        );
-                        if (selected != null) {
-                          setDialogState(() {
-                            birthDate = selected;
-                            birthDateRequiredError = false;
-                          });
-                        }
-                      },
-                      icon: const Icon(Icons.calendar_month),
-                      label: Text(
-                        birthDate == null
-                            ? '選擇出生日期（FHIR 必填）'
-                            : '出生日期：${birthDate!.toIso8601String().substring(0, 10)}',
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 12, bottom: 8),
-                      child: Text(
-                        birthDate == null
-                            ? '選擇生日後會自動計算年齡'
-                            : '目前年齡：${calculateAge(birthDate!)} 歲',
-                        style: const TextStyle(color: Colors.white70),
-                      ),
-                    ),
-                    if (birthDateRequiredError)
-                      const Padding(
-                        padding: EdgeInsets.only(left: 12, bottom: 8),
-                        child: Text(
-                          '請選擇出生日期，TW Core Patient 要求此欄位。',
-                          style: TextStyle(color: Colors.redAccent),
-                        ),
-                      ),
-                  ],
-                ),
-                Row(
-                  children: [
-                    DropdownButton<String>(
-                      value: selectedGender,
-                      items: ['男', '女']
-                          .map(
-                            (v) => DropdownMenuItem(value: v, child: Text(v)),
-                          )
-                          .toList(),
-                      onChanged: (val) =>
-                          setDialogState(() => selectedGender = val!),
-                    ),
-                  ],
-                ),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'Pressure Injury Risk (Braden Scale)',
-                          style: TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        const SizedBox(height: 10),
-                        if (bradenResult == null)
-                          Text(
-                            'Not yet assessed',
-                            style: TextStyle(
-                              color: Theme.of(
-                                context,
-                              ).colorScheme.onSurfaceVariant,
-                            ),
-                          )
-                        else
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            children: [
-                              Text(
-                                'Total Score: ${bradenResult!.totalScore}',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 6,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: _bradenRiskColorFor(
-                                    bradenResult!.totalScore,
-                                  ),
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: Text(
-                                  bradenResult!.riskLevel,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        const SizedBox(height: 12),
-                        SizedBox(
-                          width: double.infinity,
-                          height: 56,
-                          child: FilledButton.tonalIcon(
-                            onPressed: () async {
-                              final result =
-                                  await showModalBottomSheet<BradenScaleResult>(
-                                    context: context,
-                                    isScrollControlled: true,
-                                    useSafeArea: true,
-                                    builder: (_) => BradenScaleAssessmentSheet(
-                                      initialResult: bradenResult,
-                                    ),
-                                  );
-                              if (result != null) {
-                                setDialogState(() {
-                                  bradenResult = result;
-                                  bradenRequiredError = false;
-                                });
-                              }
-                            },
-                            icon: Icon(
-                              bradenResult == null ? Icons.add : Icons.edit,
-                            ),
-                            label: Text(
-                              bradenResult == null
-                                  ? 'Assess Braden Scale'
-                                  : 'Edit Assessment',
-                            ),
-                          ),
-                        ),
-                        if (bradenRequiredError) ...[
-                          const SizedBox(height: 8),
-                          const Text(
-                            'Complete the Braden assessment before registering.',
-                            style: TextStyle(color: Colors.red),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                if (nameController.text.isEmpty || idController.text.isEmpty) {
-                  return;
-                }
-                if (birthDate == null) {
-                  setDialogState(() => birthDateRequiredError = true);
-                  return;
-                }
-                if (bradenResult == null) {
-                  setDialogState(() => bradenRequiredError = true);
-                  return;
-                }
-                final newPatient = Patient(
-                  bedNumber: bedController.text,
-                  name: nameController.text,
-                  id: idController.text,
-                  gender: selectedGender,
-                  age: calculateAge(birthDate!),
-                  birthDate: birthDate!.toIso8601String().substring(0, 10),
-                  bradenScore: bradenResult!.totalScore.toDouble(),
-                  bradenSubscaleScores: bradenResult!.subscaleScores,
-                );
-                await widget.repository.addPatient(newPatient);
-                if (context.mounted) Navigator.pop(context);
-              },
-              child: const Text('確認登錄'),
-            ),
-          ],
-        ),
-      ),
+      builder: (context) => _AddPatientDialog(repository: widget.repository),
     );
   }
 
@@ -1195,11 +1268,49 @@ class _PatientListPageState extends State<PatientListPage> {
                   return const Center(child: CircularProgressIndicator());
                 }
                 if (snapshot.hasError) {
-                  debugPrint('載入病患清單失敗: ${snapshot.error}');
-                  return const Center(
-                    child: Text(
-                      '病患資料讀取失敗，請檢查網路後重試。',
-                      style: TextStyle(fontSize: 16, color: Colors.redAccent),
+                  final error = snapshot.error;
+                  debugPrint('載入病患清單失敗: $error');
+                  final errorDetail = error is FirebaseException
+                      ? '（Firebase 錯誤：${error.code}）'
+                      : '';
+                  return Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            '病患資料讀取失敗，請檢查網路後重試。',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 16,
+                              color: Colors.redAccent,
+                            ),
+                          ),
+                          if (errorDetail.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              errorDetail,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: Colors.white70,
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 16),
+                          OutlinedButton.icon(
+                            onPressed: () {
+                              setState(() {
+                                _patientsStream = widget.repository
+                                    .watchPatients();
+                              });
+                            },
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('重新載入'),
+                          ),
+                        ],
+                      ),
                     ),
                   );
                 }
@@ -1217,11 +1328,12 @@ class _PatientListPageState extends State<PatientListPage> {
                       .compareTo(b.patient.bradenScore ?? double.infinity),
                 );
                 if (_searchQuery.isNotEmpty) {
+                  final normalizedQuery = _searchQuery.toLowerCase();
                   patientList = patientList.where((item) {
                     final p = item.patient;
-                    return p.name.contains(_searchQuery) ||
-                        p.bedNumber.contains(_searchQuery) ||
-                        p.id.contains(_searchQuery);
+                    return p.name.toLowerCase().contains(normalizedQuery) ||
+                        p.bedNumber.toLowerCase().contains(normalizedQuery) ||
+                        p.id.toLowerCase().contains(normalizedQuery);
                   }).toList();
                 }
 
@@ -1455,6 +1567,7 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
   String? _rgbLoadError;
   String? _thermalLoadError;
   bool _isParsing = true;
+  int _parseRequestId = 0;
 
   @override
   void initState() {
@@ -1465,58 +1578,58 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
   @override
   void didUpdateWidget(covariant DualModalOverlayCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.docId != widget.docId) {
+    if (oldWidget.docId != widget.docId ||
+        _extractImageSources(oldWidget.data) !=
+            _extractImageSources(widget.data)) {
       _parseImagesAsync();
     }
   }
 
+  (String, String) _extractImageSources(Map<String, dynamic> data) {
+    final isBundle = data['resourceType'] == 'Bundle';
+    if (isBundle) {
+      final rawEntries = data['entry'];
+      final entries = rawEntries is List ? rawEntries : const <dynamic>[];
+      return (
+        _extractMediaFromBundle(entries, 'RGB Optical Image'),
+        _extractMediaFromBundle(entries, 'Thermal Infrared Image'),
+      );
+    }
+    final rawComps = data['component'];
+    final comps = rawComps is List ? rawComps : const <dynamic>[];
+    return (
+      _extractValLegacy(comps, 'RGB Optical Image', 'Wound image'),
+      _extractValLegacy(comps, 'Thermal Infrared Image', 'Thermal Image'),
+    );
+  }
+
   String _extractMediaFromBundle(List<dynamic> entries, String title) {
-    for (var e in entries) {
-      if (e['resource'] != null &&
-          e['resource']['resourceType'] == 'Media' &&
-          e['resource']['content'] != null &&
-          e['resource']['content']['title'] == title) {
-        return e['resource']['content']['url'] ??
-            e['resource']['content']['data'] ??
-            '';
-      }
+    for (final e in entries) {
+      if (e is! Map) continue;
+      final resource = e['resource'];
+      if (resource is! Map || resource['resourceType'] != 'Media') continue;
+      final content = resource['content'];
+      if (content is! Map || content['title'] != title) continue;
+      final url = content['url'];
+      if (url is String && url.isNotEmpty) return url;
+      final data = content['data'];
+      if (data is String && data.isNotEmpty) return data;
     }
     return '';
   }
 
   Future<void> _parseImagesAsync() async {
+    final requestId = ++_parseRequestId;
     setState(() => _isParsing = true);
     await Future.delayed(const Duration(milliseconds: 50));
-    if (!mounted) return;
+    if (!mounted || requestId != _parseRequestId) return;
     try {
-      String rgbBase64 = '';
-      String thermalBase64 = '';
-
-      bool isBundle = widget.data['resourceType'] == 'Bundle';
-      if (isBundle) {
-        List<dynamic> entries = widget.data['entry'] ?? [];
-        rgbBase64 = _extractMediaFromBundle(entries, 'RGB Optical Image');
-        thermalBase64 = _extractMediaFromBundle(
-          entries,
-          'Thermal Infrared Image',
-        );
-      } else {
-        List<dynamic> comps = widget.data['component'] ?? [];
-        rgbBase64 = _extractValLegacy(
-          comps,
-          'RGB Optical Image',
-          'Wound image',
-        );
-        thermalBase64 = _extractValLegacy(
-          comps,
-          'Thermal Infrared Image',
-          'Thermal Image',
-        );
-      }
+      final (rgbSource, thermalSource) = _extractImageSources(widget.data);
       final imageResults = await Future.wait<_ImageLoadResult>([
-        _loadImageBytes(rgbBase64),
-        _loadImageBytes(thermalBase64),
+        _loadImageBytes(rgbSource),
+        _loadImageBytes(thermalSource),
       ]);
+      if (!mounted || requestId != _parseRequestId) return;
       final rgbResult = imageResults[0];
       final thermalResult = imageResults[1];
       _rgbBytes = rgbResult.bytes;
@@ -1526,7 +1639,9 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
     } catch (e) {
       debugPrint('圖片解析異常: $e');
     } finally {
-      if (mounted) setState(() => _isParsing = false);
+      if (mounted && requestId == _parseRequestId) {
+        setState(() => _isParsing = false);
+      }
     }
   }
 
@@ -1539,12 +1654,35 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
     try {
       if (value.startsWith('https://') || value.startsWith('http://')) {
         final imageLoader = widget.imageLoader;
-        if (imageLoader == null) await _ensureAnonymousUid();
-        final bytes =
-            await (imageLoader?.call(value) ??
-                FirebaseStorage.instance
-                    .refFromURL(value)
-                    .getData(10 * 1024 * 1024));
+        if (imageLoader != null) {
+          final bytes = await imageLoader(value);
+          if (bytes == null || bytes.isEmpty) {
+            return const _ImageLoadResult(null, 'Storage 回傳空白圖片');
+          }
+          return _ImageLoadResult(bytes, null);
+        }
+
+        await _ensureAnonymousUid();
+        Uint8List? bytes;
+        try {
+          bytes = await FirebaseStorage.instance
+              .refFromURL(value)
+              .getData(10 * 1024 * 1024);
+        } on ClientException {
+          final idToken = await FirebaseAuth.instance.currentUser?.getIdToken();
+          if (idToken == null || idToken.isEmpty) rethrow;
+          final response = await http.get(
+            Uri.parse(value),
+            headers: {'Authorization': 'Firebase $idToken'},
+          );
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            throw ClientException(
+              'Request to $value failed with status ${response.statusCode}.',
+              Uri.parse(value),
+            );
+          }
+          bytes = response.bodyBytes;
+        }
         if (bytes == null || bytes.isEmpty) {
           return const _ImageLoadResult(null, 'Storage 回傳空白圖片');
         }
@@ -1599,33 +1737,46 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
     return t.toString();
   }
 
+  String? _firstCodingCode(dynamic code) {
+    if (code is! Map) return null;
+    final coding = code['coding'];
+    if (coding is! List || coding.isEmpty) return null;
+    final first = coding.first;
+    if (first is! Map) return null;
+    final value = first['code'];
+    return value is String ? value : null;
+  }
+
   String _extractBundleComponent(
     List<dynamic> entries,
     String code, {
     bool isText = false,
   }) {
-    for (var e in entries) {
-      if (e['resource'] != null &&
-          e['resource']['resourceType'] == 'Observation' &&
-          e['resource']['code']?['coding']?[0]?['code'] == '39126-8') {
-        List<dynamic> comps = e['resource']['component'] ?? [];
-        for (var c in comps) {
-          if (isText) {
-            if (c['code']?['text'] == code) {
-              return c['valueCodeableConcept']?['text'] ??
-                  c['valueQuantity']?['value']?.toString() ??
-                  '';
-            }
-          } else {
-            if (c['code']?['coding']?[0]?['code'] == code) {
-              if (c['valueCodeableConcept'] != null) {
-                return c['valueCodeableConcept']['text'] ?? '';
-              }
-              if (c['valueQuantity'] != null) {
-                return c['valueQuantity']['value']?.toString() ?? '';
-              }
-            }
-          }
+    for (final e in entries) {
+      if (e is! Map) continue;
+      final resource = e['resource'];
+      if (resource is! Map ||
+          resource['resourceType'] != 'Observation' ||
+          _firstCodingCode(resource['code']) != '39126-8') {
+        continue;
+      }
+      final comps = resource['component'];
+      if (comps is! List) continue;
+      for (final c in comps) {
+        if (c is! Map) continue;
+        final componentCode = c['code'];
+        if (componentCode is! Map) continue;
+        final matched = isText
+            ? componentCode['text'] == code
+            : _firstCodingCode(componentCode) == code;
+        if (!matched) continue;
+        final concept = c['valueCodeableConcept'];
+        if (concept is Map && concept['text'] is String) {
+          return concept['text'] as String;
+        }
+        final quantity = c['valueQuantity'];
+        if (quantity is Map && quantity['value'] != null) {
+          return quantity['value'].toString();
         }
       }
     }
@@ -1633,11 +1784,17 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
   }
 
   String _extractVitalSignFromBundle(List<dynamic> entries, String loinc) {
-    for (var e in entries) {
-      if (e['resource'] != null &&
-          e['resource']['resourceType'] == 'Observation' &&
-          e['resource']['code']?['coding']?[0]?['code'] == loinc) {
-        return e['resource']['valueQuantity']?['value']?.toString() ?? '';
+    for (final e in entries) {
+      if (e is! Map) continue;
+      final resource = e['resource'];
+      if (resource is! Map ||
+          resource['resourceType'] != 'Observation' ||
+          _firstCodingCode(resource['code']) != loinc) {
+        continue;
+      }
+      final quantity = resource['valueQuantity'];
+      if (quantity is Map && quantity['value'] != null) {
+        return quantity['value'].toString();
       }
     }
     return '';
@@ -1766,18 +1923,15 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
     Color deltaColor = Colors.grey;
     String alertText = '溫差評估';
     if (deltaT != null) {
+      deltaColor = _deltaTColorFor(deltaT);
       if (deltaT <= -0.1) {
         // 🌟 根據文獻，加入缺血 DTI 預警判斷
-        deltaColor = Colors.purpleAccent;
         alertText = '❄️ 低溫缺血警示 (ΔT $deltaT°C)';
       } else if (deltaT >= 2.0) {
-        deltaColor = Colors.redAccent;
         alertText = '🔥 顯著發炎 (ΔT +$deltaT°C)';
       } else if (deltaT >= 1.0) {
-        deltaColor = Colors.amberAccent;
         alertText = '⚠️ 輕度充血 (ΔT +$deltaT°C)';
       } else {
-        deltaColor = Colors.greenAccent;
         alertText = '✅ 正常範圍 (ΔT $deltaT°C)';
       }
     }
@@ -2281,42 +2435,52 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
 
                       var docs = snapshot.data!.docs;
 
+                      DateTime? recordDateTime(Map<String, dynamic> data) {
+                        final effective = data['effectiveDateTime'];
+                        if (effective is String) {
+                          final parsed = DateTime.tryParse(effective);
+                          if (parsed != null) return parsed.toLocal();
+                        }
+                        final timestamp = data['timestamp'];
+                        if (timestamp is Timestamp) {
+                          return timestamp.toDate().toLocal();
+                        }
+                        return null;
+                      }
+
                       Set<String> sites = {'全部'};
                       for (var d in docs) {
-                        String s = (d.data() as Map)['bodySite']?['text'] ?? '';
+                        final bodySite = (d.data() as Map)['bodySite'];
+                        final s = bodySite is Map && bodySite['text'] is String
+                            ? bodySite['text'] as String
+                            : '';
                         if (s.isNotEmpty) sites.add(s);
                       }
 
+                      final activeSite = sites.contains(_selectedSite)
+                          ? _selectedSite
+                          : '全部';
+
                       var filteredDocs = docs;
-                      if (_selectedSite != '全部') {
-                        filteredDocs = docs
-                            .where(
-                              (d) =>
-                                  ((d.data() as Map)['bodySite']?['text'] ??
-                                      '') ==
-                                  _selectedSite,
-                            )
-                            .toList();
+                      if (activeSite != '全部') {
+                        filteredDocs = docs.where((d) {
+                          final bodySite = (d.data() as Map)['bodySite'];
+                          final s =
+                              bodySite is Map && bodySite['text'] is String
+                              ? bodySite['text'] as String
+                              : '';
+                          return s == activeSite;
+                        }).toList();
                       }
 
                       // 🌟 時間軸日期分組邏輯
                       Map<String, List<DocumentSnapshot>> groupedByDate = {};
                       for (var d in filteredDocs) {
                         final data = d.data() as Map<String, dynamic>;
-                        String dateStr = '未知日期';
-                        if (data['effectiveDateTime'] != null) {
-                          DateTime dt = DateTime.parse(
-                            data['effectiveDateTime'],
-                          ).toLocal();
-                          dateStr =
-                              '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
-                        } else if (data['timestamp'] is Timestamp) {
-                          DateTime dt = (data['timestamp'] as Timestamp)
-                              .toDate()
-                              .toLocal();
-                          dateStr =
-                              '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
-                        }
+                        final dt = recordDateTime(data);
+                        final dateStr = dt == null
+                            ? '未知日期'
+                            : '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
                         if (!groupedByDate.containsKey(dateStr)) {
                           groupedByDate[dateStr] = [];
                         }
@@ -2340,7 +2504,7 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                               physics: const AlwaysScrollableScrollPhysics(),
                               child: Row(
                                 children: sites.map((site) {
-                                  bool isSelected = _selectedSite == site;
+                                  bool isSelected = activeSite == site;
                                   return Padding(
                                     padding: const EdgeInsets.only(right: 8.0),
                                     child: ChoiceChip(
@@ -2403,14 +2567,20 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                                       String dateKey = sortedDates[index];
                                       var dayDocs = groupedByDate[dateKey]!;
                                       dayDocs.sort((a, b) {
-                                        String timeA =
-                                            (a.data()
-                                                as Map)['effectiveDateTime'] ??
-                                            '';
-                                        String timeB =
-                                            (b.data()
-                                                as Map)['effectiveDateTime'] ??
-                                            '';
+                                        final timeA =
+                                            recordDateTime(
+                                              a.data() as Map<String, dynamic>,
+                                            ) ??
+                                            DateTime.fromMillisecondsSinceEpoch(
+                                              0,
+                                            );
+                                        final timeB =
+                                            recordDateTime(
+                                              b.data() as Map<String, dynamic>,
+                                            ) ??
+                                            DateTime.fromMillisecondsSinceEpoch(
+                                              0,
+                                            );
                                         return timeB.compareTo(timeA);
                                       });
 
@@ -2679,6 +2849,40 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
   DateTime _selectedCaptureTime = DateTime.now();
 
   final WoundFeatureData featureData = WoundFeatureData();
+  late final TextEditingController _lengthController;
+  late final TextEditingController _widthController;
+  late final TextEditingController _depthController;
+  late final TextEditingController _icd10Controller;
+  late final TextEditingController _snomedController;
+  String? _dimensionError;
+
+  @override
+  void initState() {
+    super.initState();
+    _lengthController = TextEditingController(
+      text: featureData.lengthCm.toString(),
+    );
+    _widthController = TextEditingController(
+      text: featureData.widthCm.toString(),
+    );
+    _depthController = TextEditingController(
+      text: featureData.depthCm.toString(),
+    );
+    _icd10Controller = TextEditingController(text: featureData.icd10CmCode);
+    _snomedController = TextEditingController(
+      text: featureData.bodySiteSnomedCode,
+    );
+  }
+
+  @override
+  void dispose() {
+    _lengthController.dispose();
+    _widthController.dispose();
+    _depthController.dispose();
+    _icd10Controller.dispose();
+    _snomedController.dispose();
+    super.dispose();
+  }
 
   Future<void> _pickDateTime() async {
     final DateTime? date = await showDatePicker(
@@ -3093,13 +3297,20 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
                           child: GestureDetector(
                             key: const ValueKey('thermal-image-canvas'),
                             behavior: HitTestBehavior.opaque,
-                            onTapUp: (details) => _placeSelectedMarker(
-                              Offset(
-                                details.localPosition.dx / constraints.maxWidth,
-                                details.localPosition.dy /
-                                    constraints.maxHeight,
-                              ),
-                            ),
+                            onTapUp: (details) {
+                              if (constraints.maxWidth <= 0 ||
+                                  constraints.maxHeight <= 0) {
+                                return;
+                              }
+                              _placeSelectedMarker(
+                                Offset(
+                                  details.localPosition.dx /
+                                      constraints.maxWidth,
+                                  details.localPosition.dy /
+                                      constraints.maxHeight,
+                                ),
+                              );
+                            },
                           ),
                         ),
                         _buildThermalMarker(
@@ -3160,9 +3371,7 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
               decoration: BoxDecoration(
                 color: Colors.white.withValues(alpha: 0.05),
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: deltaT >= 2.0 ? Colors.redAccent : Colors.greenAccent,
-                ),
+                border: Border.all(color: _deltaTColorFor(deltaT)),
               ),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
@@ -3186,9 +3395,7 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
                     style: TextStyle(
                       fontSize: 14,
                       fontWeight: FontWeight.bold,
-                      color: deltaT >= 2.0
-                          ? Colors.redAccent
-                          : Colors.greenAccent,
+                      color: _deltaTColorFor(deltaT),
                     ),
                   ),
                 ],
@@ -3281,6 +3488,7 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
             children: [
               Expanded(
                 child: TextField(
+                  controller: _lengthController,
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                   ),
@@ -3290,14 +3498,20 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
                     filled: true,
                   ),
                   onChanged: (value) {
-                    featureData.lengthCm =
-                        double.tryParse(value) ?? featureData.lengthCm;
+                    final parsed = double.tryParse(value.trim());
+                    if (parsed != null && parsed.isFinite && parsed > 0) {
+                      featureData.lengthCm = parsed;
+                    }
+                    if (_dimensionError != null) {
+                      setState(() => _dimensionError = null);
+                    }
                   },
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: TextField(
+                  controller: _widthController,
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                   ),
@@ -3307,14 +3521,20 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
                     filled: true,
                   ),
                   onChanged: (value) {
-                    featureData.widthCm =
-                        double.tryParse(value) ?? featureData.widthCm;
+                    final parsed = double.tryParse(value.trim());
+                    if (parsed != null && parsed.isFinite && parsed > 0) {
+                      featureData.widthCm = parsed;
+                    }
+                    if (_dimensionError != null) {
+                      setState(() => _dimensionError = null);
+                    }
                   },
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: TextField(
+                  controller: _depthController,
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                   ),
@@ -3324,13 +3544,25 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
                     filled: true,
                   ),
                   onChanged: (value) {
-                    featureData.depthCm =
-                        double.tryParse(value) ?? featureData.depthCm;
+                    final parsed = double.tryParse(value.trim());
+                    if (parsed != null && parsed.isFinite && parsed > 0) {
+                      featureData.depthCm = parsed;
+                    }
+                    if (_dimensionError != null) {
+                      setState(() => _dimensionError = null);
+                    }
                   },
                 ),
               ),
             ],
           ),
+          if (_dimensionError != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              _dimensionError!,
+              style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+            ),
+          ],
           const SizedBox(height: 16),
           const Text(
             '院方確認的臨床代碼',
@@ -3338,6 +3570,7 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
           ),
           const SizedBox(height: 6),
           TextField(
+            controller: _icd10Controller,
             decoration: const InputDecoration(
               labelText: 'ICD-10-CM L89 子碼',
               hintText: '例如：L89.623',
@@ -3348,6 +3581,7 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
           ),
           const SizedBox(height: 8),
           TextField(
+            controller: _snomedController,
             decoration: const InputDecoration(
               labelText: '部位 SNOMED CT code',
               hintText: '由院方臨床字典提供',
@@ -3512,6 +3746,31 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
               Expanded(
                 child: ElevatedButton.icon(
                   onPressed: () {
+                    final length = double.tryParse(
+                      _lengthController.text.trim(),
+                    );
+                    final width = double.tryParse(_widthController.text.trim());
+                    final depth = double.tryParse(_depthController.text.trim());
+                    if (length == null ||
+                        !length.isFinite ||
+                        length <= 0 ||
+                        width == null ||
+                        !width.isFinite ||
+                        width <= 0 ||
+                        depth == null ||
+                        !depth.isFinite ||
+                        depth <= 0) {
+                      setState(
+                        () => _dimensionError = '請輸入大於 0 的有效傷口長度、寬度與深度數值。',
+                      );
+                      return;
+                    }
+                    featureData
+                      ..lengthCm = length
+                      ..widthCm = width
+                      ..depthCm = depth
+                      ..icd10CmCode = _icd10Controller.text.trim().toUpperCase()
+                      ..bodySiteSnomedCode = _snomedController.text.trim();
                     final record = WoundPhotoRecord(
                       rgbBytes: rgbBytes!,
                       thermalBytes: thermalBytes!,
@@ -3639,10 +3898,6 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
         return;
       }
 
-      final bradenResult = BradenScaleResult.fromScore(
-        bradenScore.toInt(),
-        subscaleScores: subscaleScores,
-      );
       final builder = FhirBundleBuilder(
         patientIdentifierSystem: 'https://hospital.example/identifiers/mrn',
         researchIdentifierSystem:
@@ -3654,6 +3909,10 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
       );
 
       try {
+        final bradenResult = BradenScaleResult.fromScore(
+          bradenScore.toInt(),
+          subscaleScores: subscaleScores,
+        );
         for (var entry in _capturedWounds.entries) {
           final partName = entry.key;
           final record = entry.value;
@@ -3685,15 +3944,21 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
             WoundImageAsset(
               modality: WoundImageModality.rgb,
               bytes: record.rgbBytes,
-              url:
-                  'https://offline.local/wounds/$widget.patientDocId/rgb/${record.captureTime.microsecondsSinceEpoch}',
+              url: buildOfflineWoundImageUrl(
+                patientDocId: widget.patientDocId,
+                modality: WoundImageModality.rgb,
+                captureTime: record.captureTime,
+              ),
               creation: record.captureTime,
             ),
             WoundImageAsset(
               modality: WoundImageModality.thermal,
               bytes: record.thermalBytes,
-              url:
-                  'https://offline.local/wounds/$widget.patientDocId/thermal/${record.captureTime.microsecondsSinceEpoch}',
+              url: buildOfflineWoundImageUrl(
+                patientDocId: widget.patientDocId,
+                modality: WoundImageModality.thermal,
+                captureTime: record.captureTime,
+              ),
               creation: record.captureTime,
             ),
           ];

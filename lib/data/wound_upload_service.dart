@@ -14,11 +14,17 @@ class WoundUploadService {
     required List<WoundUploadRecord> records,
     required WoundUploadProgress onRecordUploaded,
   }) async {
+    var lastUploadTimestamp = 0;
     for (final record in records) {
+      final now = DateTime.now().microsecondsSinceEpoch;
+      final uploadTimestamp = now > lastUploadTimestamp
+          ? now
+          : lastUploadTimestamp + 1;
+      lastUploadTimestamp = uploadTimestamp;
       await repository.uploadRecord(
         uid: uid,
         patientDocId: patientDocId,
-        uploadId: DateTime.now().microsecondsSinceEpoch.toString(),
+        uploadId: uploadTimestamp.toString(),
         record: record,
       );
       onRecordUploaded(record.bodySite);

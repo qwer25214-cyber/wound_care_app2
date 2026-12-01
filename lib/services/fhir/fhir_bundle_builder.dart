@@ -141,9 +141,7 @@ class FhirBundleBuilder {
         'FHIR identifier systems and profile URL are required.',
       );
     }
-    if (patient.birthDate == null ||
-        !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(patient.birthDate!) ||
-        DateTime.tryParse(patient.birthDate!) == null) {
+    if (!_isValidIsoDate(patient.birthDate)) {
       throw ArgumentError.value(
         patient.birthDate,
         'patientRecord.patient.birthDate',
@@ -537,6 +535,18 @@ class FhirBundleBuilder {
   String _fhirDateTime(DateTime value) => value.toUtc().toIso8601String();
 
   bool _isPositiveFinite(double value) => value.isFinite && value > 0;
+
+  bool _isValidIsoDate(String? value) {
+    if (value == null || !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value)) {
+      return false;
+    }
+    final parsed = DateTime.tryParse(value);
+    if (parsed == null) return false;
+    final parts = value.split('-');
+    return parsed.year == int.parse(parts[0]) &&
+        parsed.month == int.parse(parts[1]) &&
+        parsed.day == int.parse(parts[2]);
+  }
 
   bool _isAbsoluteUri(String value) {
     final uri = Uri.tryParse(value);

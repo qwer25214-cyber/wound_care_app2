@@ -90,4 +90,30 @@ void main() {
     expect(summary, isNot(contains('分期：第二期')));
     expect(summary, contains('不提供診斷或處置建議'));
   });
+
+  test('computes patient age in handoff summary using generatedAt date', () {
+    const patient = Patient(
+      bedNumber: '301-A',
+      name: '測試病患',
+      id: 'MRN-11',
+      gender: '男',
+      age: 99,
+      birthDate: '1956-05-12',
+      bradenScore: 16,
+    );
+
+    final beforeBirthday = PatientHandoffSummary.generate(
+      patient: patient,
+      woundRecords: const [],
+      generatedAt: DateTime(2020, 5, 11, 10),
+    );
+    final onBirthday = PatientHandoffSummary.generate(
+      patient: patient,
+      woundRecords: const [],
+      generatedAt: DateTime(2020, 5, 12, 10),
+    );
+
+    expect(beforeBirthday, contains('年齡：63 歲'));
+    expect(onBirthday, contains('年齡：64 歲'));
+  });
 }

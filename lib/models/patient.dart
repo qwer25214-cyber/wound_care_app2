@@ -25,8 +25,10 @@ class Patient {
     final validDateOfBirth = _parseBirthDate(dateOfBirth);
     if (validDateOfBirth == null) return null;
     final parsed = DateTime.parse(validDateOfBirth);
-    if (parsed.isAfter(date)) return null;
-    return calculateAge(parsed, onDate: date);
+    final birthDay = DateTime(parsed.year, parsed.month, parsed.day);
+    final targetDay = DateTime(date.year, date.month, date.day);
+    if (birthDay.isAfter(targetDay)) return null;
+    return calculateAge(birthDay, onDate: targetDay);
   }
 
   int get displayAge => ageOn(DateTime.now()) ?? age;

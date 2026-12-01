@@ -32,9 +32,18 @@
   <title>wound_care_app2</title>
   <link rel="manifest" href="manifest.json">
 
-  <!-- 🌟 注入行動裝置專用的開發者控制台 (Eruda) -->
-  <script src="https://cdn.jsdelivr.net/npm/eruda"></script>
-  <script>eruda.init();</script>
+  <!-- 僅在網址加上 ?debug=1 時非同步載入行動端除錯面板 (Eruda)，避免阻塞網頁啟動 -->
+  <script>
+    if (new URLSearchParams(window.location.search).get('debug') === '1') {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/eruda';
+      script.async = true;
+      script.onload = function () {
+        if (window.eruda) window.eruda.init();
+      };
+      document.head.appendChild(script);
+    }
+  </script>
 </head>
 <body>
   <!--

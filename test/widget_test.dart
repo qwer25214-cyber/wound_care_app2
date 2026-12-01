@@ -18,6 +18,7 @@ import 'package:wound_care_app2/data/wound_upload_repository.dart';
 import 'package:wound_care_app2/data/wound_upload_service.dart';
 import 'package:wound_care_app2/main.dart';
 import 'package:wound_care_app2/models/patient.dart';
+import 'package:wound_care_app2/models/wound_image_asset.dart';
 
 class _EmptyPatientRepository implements PatientRepository {
   const _EmptyPatientRepository();
@@ -79,6 +80,7 @@ class _RecordingPatientRepository implements PatientRepository {
 class _FakeWoundUploadRepository implements WoundUploadRepository {
   final List<String> attemptedSites = [];
   final List<String> uploadedSites = [];
+  final List<String> uploadIds = [];
   String? failOnBodySite;
 
   @override
@@ -89,6 +91,7 @@ class _FakeWoundUploadRepository implements WoundUploadRepository {
     required WoundUploadRecord record,
   }) async {
     attemptedSites.add(record.bodySite);
+    uploadIds.add(uploadId);
     if (record.bodySite == failOnBodySite) {
       throw StateError('Upload failed for ${record.bodySite}');
     }
@@ -776,4 +779,210 @@ void main() {
     expect(repository.addedPatients.single.birthDate, isNotNull);
     expect(repository.addedPatients.single.age, greaterThan(0));
   });
+
+  test('builds valid offline wound image URLs with patientDocId', () {
+    final captureTime = DateTime.utc(2026, 11, 29, 8, 30);
+    final url = buildOfflineWoundImageUrl(
+      patientDocId: 'patient doc/1',
+      modality: WoundImageModality.rgb,
+      captureTime: captureTime,
+    );
+
+    final parsed = Uri.tryParse(url);
+    expect(parsed, isNotNull);
+    expect(parsed!.scheme, 'https');
+    expect(parsed.host, 'offline.local');
+    expect(url, contains('patient%20doc%2F1'));
+    expect(url, isNot(contains('Instance of')));
+  });
+
+  test('assigns distinct upload IDs to consecutive records in a batch', () async {
+    final repository = _FakeWoundUploadRepository();
+    final uploadService = WoundUploadService(repository: repository);
+
+    await uploadService.uploadRecords(
+      uid: 'user-1',
+      patientDocId: 'patient-1',
+      records: [
+        _woundUploadRecord('site-1'),
+        _woundUploadRecord('site-2'),
+        _woundUploadRecord('site-3'),
+      ],
+      onRecordUploaded: (_) {},
+    );
+
+    expect(repository.uploadIds, hasLength(3));
+    expect(repository.uploadIds.toSet(), hasLength(3));
+  });
+
+  test('calculates newborn age on exact UTC birth date', () {
+    const patient = Patient(
+      bedNumber: '101',
+      name: 'Newborn',
+      id: 'MRN-NB',
+      gender: '男',
+      age: 0,
+      birthDate: '2026-03-10',
+      bradenScore: 18,
+    );
+
+    expect(patient.ageOn(DateTime.utc(2026, 3, 10)), 0);
+    expect(patient.ageOn(DateTime.utc(2026, 3, 9)), isNull);
+  });
+
+  testWidgets('renders DualModalOverlayCard safely when coding lists are empty', (
+    WidgetTester tester,
+  ) async {
+    final bundle = <String, dynamic>{
+      'resourceType': 'Bundle',
+      'bodySite': {'text': '足跟'},
+      'entry': [
+        {
+          'resource': {
+            'resourceType': 'Observation',
+            'code': {'coding': []},
+            'component': [
+              {
+                'code': {'coding': []},
+                'valueCodeableConcept': {'text': '無'},
+              },
+            ],
+          },
+        },
+      ],
+    };
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: DualModalOverlayCard(
+              docId: 'empty-coding-record',
+              data: bundle,
+              onDelete: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pumpAndSettle();
+
+    expect(find.text('足跟'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('matches patients case-insensitively when searching', (
+    WidgetTester tester,
+  ) async {
+    const patient = Patient(
+      bedNumber: '301-A',
+      name: 'Alice Chen',
+      id: 'MRN-009',
+      gender: '女',
+      age: 65,
+      birthDate: '1961-01-01',
+      bradenScore: 16,
+    );
+    await tester.pumpWidget(
+      WoundCareApp(
+        patientRepository: _PatientRepositoryWithPatients([
+          const PatientRecord(documentId: 'doc-1', patient: patient),
+        ]),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField).first, 'mrn-009');
+    await tester.pumpAndSettle();
+
+    expect(find.text('Alice Chen'), findsOneWidget);
+  });
+
+  testWidgets('shows validation errors for blank name and MRN in add dialog', (
+    WidgetTester tester,
+  ) async {
+    final repository = _RecordingPatientRepository();
+    await tester.pumpWidget(WoundCareApp(patientRepository: repository));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('新增病患'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('確認登錄'));
+    await tester.tap(find.text('確認登錄'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('請輸入病患姓名'), findsOneWidget);
+    expect(find.text('請輸入病歷號'), findsOneWidget);
+    expect(repository.addedPatients, isEmpty);
+  });
+
+  testWidgets(
+    'preserves step 3 inputs across steps and validates wound dimensions',
+    (WidgetTester tester) async {
+      const patient = Patient(
+        bedNumber: '301-A',
+        name: '測試病患',
+        id: 'test-001',
+        gender: '女',
+        age: 70,
+        bradenScore: 15,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WoundCaptureWizardPage(
+            patient: patient,
+            partName: '足跟',
+            cameraService: _FakeWoundCameraService(),
+            resolveUserUid: () async => 'test-user-uid',
+          ),
+        ),
+      );
+
+      await tester.ensureVisible(find.text('擷取 RGB + Thermal'));
+      await tester.tap(find.text('擷取 RGB + Thermal'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('下一步').first);
+      await tester.tap(find.text('下一步').first);
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('下一步').first);
+      await tester.tap(find.text('下一步').first);
+      await tester.pumpAndSettle();
+
+      await tester.enterText(find.widgetWithText(TextField, '長度'), '0');
+      await tester.enterText(
+        find.widgetWithText(TextField, 'ICD-10-CM L89 子碼'),
+        'L89.623',
+      );
+      tester.testTextInput.hide();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('完成並暫存'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('完成並暫存'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('請輸入大於 0 的有效傷口長度、寬度與深度數值。'), findsOneWidget);
+
+      await tester.ensureVisible(find.widgetWithText(TextField, '長度'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, '長度'), '3.5');
+      tester.testTextInput.hide();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('上一步'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('上一步'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.text('下一步').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('下一步').first);
+      await tester.pumpAndSettle();
+
+      expect(find.text('3.5'), findsOneWidget);
+      expect(find.text('L89.623'), findsOneWidget);
+    },
+  );
 }

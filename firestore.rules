@@ -1,0 +1,17 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    match /patients/{patientId} {
+      allow read, create, update, delete: if isSignedIn();
+
+      match /observations/{observationId} {
+        allow read, create, update, delete: if isSignedIn();
+      }
+    }
+  }
+}

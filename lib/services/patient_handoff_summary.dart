@@ -14,7 +14,7 @@ class PatientHandoffSummary {
       '床號：${patient.bedNumber.isEmpty ? '未登錄' : patient.bedNumber}',
       '病歷號：${patient.id.isEmpty ? '未登錄' : patient.id}',
       '性別：${patient.gender}',
-      '年齡：${patient.displayAge} 歲',
+      '年齡：${patient.ageOn(now) ?? patient.age} 歲',
       '出生日期：${patient.birthDate ?? '未登錄'}',
       'Braden：${patient.bradenScore == null ? '未評估' : '${patient.bradenScore!.toInt()} 分'}',
       '',
