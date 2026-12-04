@@ -68,7 +68,7 @@ class FirebaseWoundUploadRepository implements WoundUploadRepository {
           .add(
             record.buildBundle(rgbUrl: imageUrls[0], thermalUrl: imageUrls[1]),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 20));
     } catch (_) {
       for (final reference in uploadedReferences) {
         try {

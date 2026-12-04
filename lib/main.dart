@@ -11,6 +11,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'data/patient_repository.dart';
+import 'data/wound_draft.dart';
+import 'data/wound_draft_store.dart';
 import 'data/wound_upload.dart';
 import 'data/wound_upload_repository.dart';
 import 'data/wound_upload_service.dart';
@@ -72,13 +74,21 @@ Future<void> main() async {
   runApp(const WoundCareApp());
 }
 
+final WoundDraftStore _defaultWoundDraftStore = createDefaultWoundDraftStore();
+
 class WoundCareApp extends StatelessWidget {
   const WoundCareApp({
     super.key,
     this.patientRepository = const FirestorePatientRepository(),
+    this.draftStore,
+    this.uploadRepository,
+    this.resolveUserUid,
   });
 
   final PatientRepository patientRepository;
+  final WoundDraftStore? draftStore;
+  final WoundUploadRepository? uploadRepository;
+  final Future<String> Function()? resolveUserUid;
 
   @override
   Widget build(BuildContext context) {
@@ -115,7 +125,12 @@ class WoundCareApp extends StatelessWidget {
           ),
         ),
       ),
-      home: PatientListPage(repository: patientRepository),
+      home: PatientListPage(
+        repository: patientRepository,
+        draftStore: draftStore,
+        uploadRepository: uploadRepository,
+        resolveUserUid: resolveUserUid,
+      ),
     );
   }
 }
@@ -257,6 +272,105 @@ class WoundPhotoRecord {
     required this.captureTime,
   });
 }
+
+WoundDraft _draftFromPhotoRecord({
+  required String patientDocId,
+  required String bodySite,
+  required WoundPhotoRecord record,
+}) => WoundDraft(
+  patientDocId: patientDocId,
+  bodySite: bodySite,
+  rgbBytes: record.rgbBytes,
+  thermalBytes: record.thermalBytes,
+  woundTemp: record.woundTemp,
+  referenceTemp: record.referenceTemp,
+  captureTime: record.captureTime,
+  stage: record.features.stage,
+  exudateAmount: record.features.exudateAmount,
+  tissueType: record.features.tissueType,
+  otherFeatures: record.features.otherFeatures,
+  lengthCm: record.features.lengthCm,
+  widthCm: record.features.widthCm,
+  depthCm: record.features.depthCm,
+  icd10CmCode: record.features.icd10CmCode,
+  bodySiteSnomedCode: record.features.bodySiteSnomedCode,
+);
+
+WoundPhotoRecord _photoRecordFromDraft(WoundDraft draft) {
+  final features = WoundFeatureData()
+    ..stage = draft.stage
+    ..exudateAmount = draft.exudateAmount
+    ..tissueType = draft.tissueType
+    ..otherFeatures = draft.otherFeatures
+    ..lengthCm = draft.lengthCm
+    ..widthCm = draft.widthCm
+    ..depthCm = draft.depthCm
+    ..icd10CmCode = draft.icd10CmCode
+    ..bodySiteSnomedCode = draft.bodySiteSnomedCode;
+  return WoundPhotoRecord(
+    rgbBytes: draft.rgbBytes,
+    thermalBytes: draft.thermalBytes,
+    features: features,
+    woundTemp: draft.woundTemp,
+    referenceTemp: draft.referenceTemp,
+    captureTime: draft.captureTime,
+  );
+}
+
+WoundUploadRecord _buildWoundUploadRecord({
+  required Patient patient,
+  required double bradenScore,
+  required String bodySite,
+  required WoundPhotoRecord record,
+}) => WoundUploadRecord(
+  bodySite: bodySite,
+  rgbBytes: record.rgbBytes,
+  thermalBytes: record.thermalBytes,
+  buildBundle: ({required String rgbUrl, required String thermalUrl}) {
+    final fhirObservation = FhirWoundObservation(
+      subject: patient,
+      bodySite: bodySite,
+      bradenScore: bradenScore,
+      features: record.features,
+      woundTemp: record.woundTemp,
+      referenceTemp: record.referenceTemp,
+      captureTime: record.captureTime,
+    );
+    final rgbMedia = FhirMedia(
+      subject: patient,
+      url: rgbUrl,
+      title: 'RGB Optical Image',
+      bodySite: bodySite,
+      captureTime: record.captureTime,
+    );
+    final thermalMedia = FhirMedia(
+      subject: patient,
+      url: thermalUrl,
+      title: 'Thermal Infrared Image',
+      bodySite: bodySite,
+      captureTime: record.captureTime,
+    );
+    final tempObservation = FhirTemperatureObservation(
+      subject: patient,
+      temperature: record.woundTemp,
+      bodySite: bodySite,
+      captureTime: record.captureTime,
+    );
+    return {
+      "resourceType": "Bundle",
+      "type": "collection",
+      "timestamp": FieldValue.serverTimestamp(),
+      "effectiveDateTime": record.captureTime.toUtc().toIso8601String(),
+      "bodySite": {"text": bodySite},
+      "entry": [
+        {"resource": fhirObservation.toJson()},
+        {"resource": tempObservation.toJson()},
+        {"resource": rgbMedia.toJson()},
+        {"resource": thermalMedia.toJson()},
+      ],
+    };
+  },
+);
 
 PressureInjuryStage _pressureInjuryStage(String stage) {
   if (stage.startsWith('第一期')) return PressureInjuryStage.stage1;
@@ -1172,21 +1286,161 @@ class _AddPatientDialogState extends State<_AddPatientDialog> {
 }
 
 class PatientListPage extends StatefulWidget {
-  const PatientListPage({super.key, required this.repository});
+  const PatientListPage({
+    super.key,
+    required this.repository,
+    this.draftStore,
+    this.uploadRepository,
+    this.resolveUserUid,
+  });
 
   final PatientRepository repository;
+  final WoundDraftStore? draftStore;
+  final WoundUploadRepository? uploadRepository;
+  final Future<String> Function()? resolveUserUid;
 
   @override
   State<PatientListPage> createState() => _PatientListPageState();
 }
 
-class _PatientListPageState extends State<PatientListPage> {
+class _PatientListPageState extends State<PatientListPage>
+    with WidgetsBindingObserver {
   late Stream<List<PatientRecord>> _patientsStream;
   String _searchQuery = '';
+  List<WoundDraft> _pendingDrafts = const [];
+  bool _isRetryingPendingDrafts = false;
+
+  WoundDraftStore get _draftStore =>
+      widget.draftStore ?? _defaultWoundDraftStore;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _patientsStream = widget.repository.watchPatients();
+    _refreshPendingDrafts();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshPendingDrafts();
+    }
+  }
+
+  Future<void> _refreshPendingDrafts() async {
+    try {
+      final drafts = await _draftStore.loadAllDrafts();
+      if (mounted) {
+        setState(() => _pendingDrafts = drafts);
+      }
+    } catch (error) {
+      debugPrint('讀取待上傳草稿失敗: $error');
+    }
+  }
+
+  Future<void> _retryAllPendingDrafts(List<PatientRecord> patients) async {
+    if (_isRetryingPendingDrafts || _pendingDrafts.isEmpty) return;
+    setState(() => _isRetryingPendingDrafts = true);
+    final messenger = ScaffoldMessenger.of(context);
+    final patientsByDocId = {
+      for (final record in patients) record.documentId: record.patient,
+    };
+    final draftsByPatient = <String, List<WoundDraft>>{};
+    for (final draft in _pendingDrafts) {
+      draftsByPatient.putIfAbsent(draft.patientDocId, () => []).add(draft);
+    }
+
+    var uploadedCount = 0;
+    var skippedCount = 0;
+    Object? lastError;
+
+    try {
+      final uid = await (widget.resolveUserUid ?? _ensureAnonymousUid)();
+      final uploadService = WoundUploadService(
+        repository:
+            widget.uploadRepository ?? const FirebaseWoundUploadRepository(),
+      );
+
+      for (final entry in draftsByPatient.entries) {
+        final patientDocId = entry.key;
+        final patient = patientsByDocId[patientDocId];
+        if (patient == null || patient.bradenScore == null) {
+          skippedCount += entry.value.length;
+          continue;
+        }
+        final records = entry.value.map((draft) {
+          return _buildWoundUploadRecord(
+            patient: patient,
+            bradenScore: patient.bradenScore!,
+            bodySite: draft.bodySite,
+            record: _photoRecordFromDraft(draft),
+          );
+        }).toList();
+
+        try {
+          await uploadService.uploadRecords(
+            uid: uid,
+            patientDocId: patientDocId,
+            records: records,
+            onRecordUploaded: (bodySite) async {
+              uploadedCount++;
+              await _draftStore.deleteDraft(
+                patientDocId: patientDocId,
+                bodySite: bodySite,
+              );
+            },
+          );
+        } catch (error) {
+          lastError = error;
+        }
+      }
+    } catch (error) {
+      lastError = error;
+    } finally {
+      await _refreshPendingDrafts();
+      if (mounted) {
+        setState(() => _isRetryingPendingDrafts = false);
+      }
+    }
+
+    if (!mounted) return;
+    if (lastError == null && skippedCount == 0 && uploadedCount > 0) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('🎉 已補傳完成 $uploadedCount 筆離線傷口紀錄！'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    } else if (lastError != null) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            uploadedCount > 0
+                ? '已補傳 $uploadedCount 筆，其餘失敗：$lastError（尚未上傳的草稿仍保留於本機）'
+                : '補傳失敗：$lastError（草稿仍保留於本機，恢復連線後可再試）',
+          ),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+    } else if (skippedCount > 0) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            uploadedCount > 0
+                ? '已補傳 $uploadedCount 筆；另有 $skippedCount 筆因病患未評估 Braden 或已移除而略過。'
+                : '有 $skippedCount 筆草稿對應的病患未完成 Braden 評估或已移除，無法自動補傳。',
+          ),
+          backgroundColor: Colors.orange,
+        ),
+      );
+    }
   }
 
   void _showAddPatientDialog() {
@@ -1322,7 +1576,13 @@ class _PatientListPageState extends State<PatientListPage> {
                     ),
                   );
                 }
-                var patientList = List<PatientRecord>.of(snapshot.data!);
+                final allPatients = snapshot.data!;
+                final pendingCountByPatient = <String, int>{};
+                for (final draft in _pendingDrafts) {
+                  pendingCountByPatient[draft.patientDocId] =
+                      (pendingCountByPatient[draft.patientDocId] ?? 0) + 1;
+                }
+                var patientList = List<PatientRecord>.of(allPatients);
                 patientList.sort(
                   (a, b) => (a.patient.bradenScore ?? double.infinity)
                       .compareTo(b.patient.bradenScore ?? double.infinity),
@@ -1337,184 +1597,291 @@ class _PatientListPageState extends State<PatientListPage> {
                   }).toList();
                 }
 
-                return ListView.builder(
-                  physics: const AlwaysScrollableScrollPhysics(),
-                  padding: const EdgeInsets.only(
-                    left: 12,
-                    right: 12,
-                    top: 8,
-                    bottom: 100,
-                  ),
-                  itemCount: patientList.length,
-                  itemBuilder: (context, index) {
-                    final record = patientList[index];
-                    final docId = record.documentId;
-                    final p = record.patient;
-                    final bradenScore = p.bradenScore;
-                    final riskColor = bradenScore == null
-                        ? Colors.grey
-                        : bradenScore <= 12
-                        ? Colors.redAccent
-                        : bradenScore <= 14
-                        ? Colors.orangeAccent
-                        : Colors.greenAccent;
-
-                    return Card(
-                      elevation: 3,
-                      margin: const EdgeInsets.only(bottom: 10),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14),
-                        side: BorderSide(
-                          color: bradenScore != null && bradenScore <= 12
-                              ? Colors.redAccent.withValues(alpha: 0.6)
-                              : Colors.transparent,
-                          width: 1.5,
+                return Column(
+                  children: [
+                    if (_pendingDrafts.isNotEmpty)
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
                         ),
-                      ),
-                      child: InkWell(
-                        onTap: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (context) => PatientHistoryPage(
-                              patient: p,
-                              patientDocId: docId,
-                            ),
+                        decoration: BoxDecoration(
+                          color: Colors.amberAccent.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: Colors.amberAccent.withValues(alpha: 0.55),
                           ),
                         ),
-                        borderRadius: BorderRadius.circular(14),
-                        child: Padding(
-                          padding: const EdgeInsets.all(12),
-                          child: Row(
-                            children: [
-                              Container(
-                                width: 54,
-                                height: 54,
-                                decoration: BoxDecoration(
-                                  color: Colors.blueGrey.withValues(
-                                    alpha: 0.25,
-                                  ),
-                                  borderRadius: BorderRadius.circular(10),
-                                ),
-                                child: Column(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    const Icon(
-                                      Icons.hotel,
-                                      color: Colors.blueAccent,
-                                      size: 20,
-                                    ),
-                                    const SizedBox(height: 2),
-                                    FittedBox(
-                                      fit: BoxFit.scaleDown,
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 2,
-                                        ),
-                                        child: Text(
-                                          p.bedNumber,
-                                          style: const TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                            color: Colors.blueAccent,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.cloud_off,
+                              color: Colors.amberAccent,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                '尚有 ${_pendingDrafts.length} 筆離線草稿待上傳（${pendingCountByPatient.length} 位病患）',
+                                style: const TextStyle(
+                                  color: Colors.amberAccent,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13,
                                 ),
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
+                            ),
+                            const SizedBox(width: 8),
+                            FilledButton.tonalIcon(
+                              onPressed: _isRetryingPendingDrafts
+                                  ? null
+                                  : () => _retryAllPendingDrafts(allPatients),
+                              icon: _isRetryingPendingDrafts
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.cloud_upload, size: 16),
+                              label: Text(
+                                _isRetryingPendingDrafts ? '補傳中...' : '一鍵補傳',
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      child: ListView.builder(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        padding: const EdgeInsets.only(
+                          left: 12,
+                          right: 12,
+                          top: 8,
+                          bottom: 100,
+                        ),
+                        itemCount: patientList.length,
+                        itemBuilder: (context, index) {
+                          final record = patientList[index];
+                          final docId = record.documentId;
+                          final p = record.patient;
+                          final bradenScore = p.bradenScore;
+                          final pendingCount = pendingCountByPatient[docId] ?? 0;
+                          final riskColor = bradenScore == null
+                              ? Colors.grey
+                              : bradenScore <= 12
+                              ? Colors.redAccent
+                              : bradenScore <= 14
+                              ? Colors.orangeAccent
+                              : Colors.greenAccent;
+
+                          return Card(
+                            elevation: 3,
+                            margin: const EdgeInsets.only(bottom: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              side: BorderSide(
+                                color: bradenScore != null && bradenScore <= 12
+                                    ? Colors.redAccent.withValues(alpha: 0.6)
+                                    : Colors.transparent,
+                                width: 1.5,
+                              ),
+                            ),
+                            child: InkWell(
+                              onTap: () async {
+                                await Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => PatientHistoryPage(
+                                      patient: p,
+                                      patientDocId: docId,
+                                      draftStore: widget.draftStore,
+                                      uploadRepository: widget.uploadRepository,
+                                      resolveUserUid: widget.resolveUserUid,
+                                    ),
+                                  ),
+                                );
+                                await _refreshPendingDrafts();
+                              },
+                              borderRadius: BorderRadius.circular(14),
+                              child: Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Row(
                                   children: [
-                                    Row(
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            p.name.isEmpty ? '未填姓名' : p.name,
+                                    Container(
+                                      width: 54,
+                                      height: 54,
+                                      decoration: BoxDecoration(
+                                        color: Colors.blueGrey.withValues(
+                                          alpha: 0.25,
+                                        ),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Column(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          const Icon(
+                                            Icons.hotel,
+                                            color: Colors.blueAccent,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(height: 2),
+                                          FittedBox(
+                                            fit: BoxFit.scaleDown,
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 2,
+                                                  ),
+                                              child: Text(
+                                                p.bedNumber,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Colors.blueAccent,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Flexible(
+                                                child: Text(
+                                                  p.name.isEmpty
+                                                      ? '未填姓名'
+                                                      : p.name,
+                                                  style: const TextStyle(
+                                                    fontSize: 17,
+                                                    fontWeight: FontWeight.bold,
+                                                  ),
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                '${p.gender} / ${p.displayAge}歲',
+                                                style: const TextStyle(
+                                                  color: Colors.grey,
+                                                  fontSize: 13,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            '病歷號: ${p.id}',
                                             style: const TextStyle(
-                                              fontSize: 17,
-                                              fontWeight: FontWeight.bold,
+                                              color: Colors.white70,
+                                              fontSize: 13,
                                             ),
                                             overflow: TextOverflow.ellipsis,
                                           ),
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Text(
-                                          '${p.gender} / ${p.displayAge}歲',
-                                          style: const TextStyle(
-                                            color: Colors.grey,
-                                            fontSize: 13,
+                                          Text(
+                                            '生日: ${p.birthDate ?? '未登錄'}',
+                                            style: const TextStyle(
+                                              color: Colors.white60,
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 4,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: riskColor.withValues(
+                                              alpha: 0.15,
+                                            ),
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                            border: Border.all(
+                                              color: riskColor.withValues(
+                                                alpha: 0.6,
+                                              ),
+                                            ),
+                                          ),
+                                          child: Text(
+                                            bradenScore == null
+                                                ? 'Braden: 未評估'
+                                                : 'Braden: ${bradenScore.toInt()}分',
+                                            style: TextStyle(
+                                              color: riskColor,
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 12,
+                                            ),
                                           ),
                                         ),
+                                        if (pendingCount > 0) ...[
+                                          const SizedBox(height: 4),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 3,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: Colors.amberAccent
+                                                  .withValues(alpha: 0.16),
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                              border: Border.all(
+                                                color: Colors.amberAccent
+                                                    .withValues(alpha: 0.6),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              '待上傳: $pendingCount',
+                                              style: const TextStyle(
+                                                color: Colors.amberAccent,
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 11,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ],
                                     ),
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      '病歷號: ${p.id}',
-                                      style: const TextStyle(
-                                        color: Colors.white70,
-                                        fontSize: 13,
+                                    IconButton(
+                                      padding: const EdgeInsets.only(left: 8),
+                                      constraints: const BoxConstraints(),
+                                      icon: const Icon(
+                                        Icons.delete_outline,
+                                        color: Colors.redAccent,
+                                        size: 22,
                                       ),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    Text(
-                                      '生日: ${p.birthDate ?? '未登錄'}',
-                                      style: const TextStyle(
-                                        color: Colors.white60,
-                                        fontSize: 12,
-                                      ),
+                                      onPressed: () =>
+                                          _confirmDeletePatient(docId, p.name),
                                     ),
                                   ],
                                 ),
                               ),
-                              const SizedBox(width: 8),
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.end,
-                                children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 8,
-                                      vertical: 4,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: riskColor.withValues(alpha: 0.15),
-                                      borderRadius: BorderRadius.circular(12),
-                                      border: Border.all(
-                                        color: riskColor.withValues(alpha: 0.6),
-                                      ),
-                                    ),
-                                    child: Text(
-                                      bradenScore == null
-                                          ? 'Braden: 未評估'
-                                          : 'Braden: ${bradenScore.toInt()}分',
-                                      style: TextStyle(
-                                        color: riskColor,
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              IconButton(
-                                padding: const EdgeInsets.only(left: 8),
-                                constraints: const BoxConstraints(),
-                                icon: const Icon(
-                                  Icons.delete_outline,
-                                  color: Colors.redAccent,
-                                  size: 22,
-                                ),
-                                onPressed: () =>
-                                    _confirmDeletePatient(docId, p.name),
-                              ),
-                            ],
-                          ),
-                        ),
+                            ),
+                          );
+                        },
                       ),
-                    );
-                  },
+                    ),
+                  ],
                 );
               },
             ),
@@ -2130,10 +2497,16 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
 class PatientHistoryPage extends StatefulWidget {
   final Patient patient;
   final String patientDocId;
+  final WoundDraftStore? draftStore;
+  final WoundUploadRepository? uploadRepository;
+  final Future<String> Function()? resolveUserUid;
   const PatientHistoryPage({
     super.key,
     required this.patient,
     required this.patientDocId,
+    this.draftStore,
+    this.uploadRepository,
+    this.resolveUserUid,
   });
   @override
   State<PatientHistoryPage> createState() => _PatientHistoryPageState();
@@ -2777,6 +3150,9 @@ class _PatientHistoryPageState extends State<PatientHistoryPage> {
                 builder: (context) => BodyPartSelectionPage(
                   patient: widget.patient,
                   patientDocId: widget.patientDocId,
+                  draftStore: widget.draftStore,
+                  uploadRepository: widget.uploadRepository,
+                  resolveUserUid: widget.resolveUserUid,
                 ),
               ),
             ),
@@ -3022,53 +3398,86 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
     );
   }
 
+  Future<void> _confirmLeaveWizard() async {
+    final shouldLeave = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('放棄目前拍攝？'),
+        content: const Text('目前已有已擷取的影像尚未暫存，離開將會遺失本次拍攝內容。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('留下繼續'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('放棄離開', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+    if (shouldLeave == true && mounted) {
+      Navigator.of(context).pop();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          '標記部位：${widget.partName}',
-          style: const TextStyle(fontSize: 18),
+    final hasUnsavedCapture = rgbBytes != null || thermalBytes != null;
+    return PopScope(
+      canPop: !hasUnsavedCapture,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _confirmLeaveWizard();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(
+            '標記部位：${widget.partName}',
+            style: const TextStyle(fontSize: 18),
+          ),
         ),
-      ),
-      body: SafeArea(
-        child: Center(
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 800),
-            width: double.infinity,
-            height: double.infinity,
-            child: Column(
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  color: const Color(0xFF1E1E1E),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      _buildStepIcon(0, Icons.camera_alt, '1. 光學'),
-                      const Icon(
-                        Icons.arrow_forward_ios,
-                        color: Colors.grey,
-                        size: 12,
-                      ),
-                      _buildStepIcon(1, Icons.thermostat, '2. 熱像與ΔT'),
-                      const Icon(
-                        Icons.arrow_forward_ios,
-                        color: Colors.grey,
-                        size: 12,
-                      ),
-                      _buildStepIcon(2, Icons.assignment, '3. 評估'),
-                    ],
+        body: SafeArea(
+          child: Center(
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 800),
+              width: double.infinity,
+              height: double.infinity,
+              child: Column(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    color: const Color(0xFF1E1E1E),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _buildStepIcon(0, Icons.camera_alt, '1. 光學'),
+                        const Icon(
+                          Icons.arrow_forward_ios,
+                          color: Colors.grey,
+                          size: 12,
+                        ),
+                        _buildStepIcon(1, Icons.thermostat, '2. 熱像與ΔT'),
+                        const Icon(
+                          Icons.arrow_forward_ios,
+                          color: Colors.grey,
+                          size: 12,
+                        ),
+                        _buildStepIcon(2, Icons.assignment, '3. 評估'),
+                      ],
+                    ),
                   ),
-                ),
-                Expanded(
-                  child: SingleChildScrollView(
-                    physics: const AlwaysScrollableScrollPhysics(),
-                    padding: const EdgeInsets.all(20.0),
-                    child: _buildCurrentStepContent(),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      padding: const EdgeInsets.all(20.0),
+                      child: _buildCurrentStepContent(),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -3802,10 +4211,20 @@ class _WoundCaptureWizardPageState extends State<WoundCaptureWizardPage> {
 class BodyPartSelectionPage extends StatefulWidget {
   final Patient patient;
   final String patientDocId;
+  final WoundDraftStore? draftStore;
+  final WoundUploadRepository? uploadRepository;
+  final Future<String> Function()? resolveUserUid;
+  final Stream<Set<String>>? existingWoundsStream;
+  final WoundCameraService? cameraService;
   const BodyPartSelectionPage({
     super.key,
     required this.patient,
     required this.patientDocId,
+    this.draftStore,
+    this.uploadRepository,
+    this.resolveUserUid,
+    this.existingWoundsStream,
+    this.cameraService,
   });
   @override
   State<BodyPartSelectionPage> createState() => _BodyPartSelectionPageState();
@@ -3814,16 +4233,187 @@ class BodyPartSelectionPage extends StatefulWidget {
 class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
   bool isBackView = true;
   final Map<String, WoundPhotoRecord> _capturedWounds = {};
-  late Stream<QuerySnapshot> _woundsStream;
+  late Stream<Set<String>> _existingWoundsStream;
+
+  WoundDraftStore get _draftStore =>
+      widget.draftStore ?? _defaultWoundDraftStore;
 
   @override
   void initState() {
     super.initState();
-    _woundsStream = FirebaseFirestore.instance
-        .collection('patients')
-        .doc(widget.patientDocId)
-        .collection('observations')
-        .snapshots();
+    _existingWoundsStream =
+        widget.existingWoundsStream ??
+        FirebaseFirestore.instance
+            .collection('patients')
+            .doc(widget.patientDocId)
+            .collection('observations')
+            .snapshots()
+            .map((snapshot) {
+              final existing = <String>{};
+              for (final doc in snapshot.docs) {
+                final data = doc.data();
+                final bodySite = data['bodySite'];
+                if (bodySite is Map && bodySite['text'] is String) {
+                  existing.add(bodySite['text'] as String);
+                }
+              }
+              return existing;
+            });
+    _restoreSavedDrafts();
+  }
+
+  Future<void> _restoreSavedDrafts() async {
+    try {
+      final drafts = await _draftStore.loadDraftsForPatient(
+        widget.patientDocId,
+      );
+      if (drafts.isEmpty || !mounted) return;
+      setState(() {
+        for (final draft in drafts) {
+          _capturedWounds[draft.bodySite] = _photoRecordFromDraft(draft);
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已自動復原 ${drafts.length} 筆未上傳傷口草稿，有訊號時可直接上傳。'),
+          backgroundColor: Colors.blueGrey.shade700,
+        ),
+      );
+    } catch (error) {
+      debugPrint('復原本機傷口草稿失敗: $error');
+    }
+  }
+
+  Future<void> _saveCapturedDraft(String bodySite, WoundPhotoRecord record) async {
+    setState(() {
+      _capturedWounds[bodySite] = record;
+    });
+    try {
+      await _draftStore.saveDraft(
+        _draftFromPhotoRecord(
+          patientDocId: widget.patientDocId,
+          bodySite: bodySite,
+          record: record,
+        ),
+      );
+    } catch (error) {
+      debugPrint('保存本機傷口草稿失敗: $error');
+    }
+  }
+
+  Future<void> _removeCapturedDraft(String bodySite) async {
+    setState(() {
+      _capturedWounds.remove(bodySite);
+    });
+    try {
+      await _draftStore.deleteDraft(
+        patientDocId: widget.patientDocId,
+        bodySite: bodySite,
+      );
+    } catch (error) {
+      debugPrint('移除本機傷口草稿失敗: $error');
+    }
+  }
+
+  Future<void> _captureForSite(String name) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final WoundPhotoRecord? result = await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => WoundCaptureWizardPage(
+          patient: widget.patient,
+          partName: name,
+          cameraService: widget.cameraService,
+          resolveUserUid: widget.resolveUserUid,
+        ),
+      ),
+    );
+    if (result != null && mounted) {
+      await _saveCapturedDraft(name, result);
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            _draftStore.persistsToDisk
+                ? '✅ 評估已暫存並備份於本機，請繼續標記或點擊上傳'
+                : '✅ 評估已暫存，請繼續標記或點擊上傳',
+            style: const TextStyle(fontSize: 14),
+          ),
+          backgroundColor: Colors.green,
+        ),
+      );
+    }
+  }
+
+  Future<void> _showCapturedDraftActions(String name) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(
+                name,
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: const Text('此部位已暫存，您可以選擇重新拍攝或移除草稿。'),
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.camera_alt, color: Colors.blueAccent),
+              title: const Text('重新拍攝此部位'),
+              onTap: () => Navigator.pop(sheetContext, 'retake'),
+            ),
+            ListTile(
+              leading: const Icon(
+                Icons.delete_outline,
+                color: Colors.redAccent,
+              ),
+              title: const Text('移除此暫存草稿'),
+              onTap: () => Navigator.pop(sheetContext, 'delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'retake') {
+      await _captureForSite(name);
+    } else if (action == 'delete') {
+      await _removeCapturedDraft(name);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已移除「$name」的暫存草稿')),
+      );
+    }
+  }
+
+  Future<void> _confirmLeaveWithDrafts() async {
+    final count = _capturedWounds.length;
+    final persistedNote = _draftStore.persistsToDisk
+        ? '這些草稿已自動保存在本機，下次進入此病患頁面或從主頁「一鍵補傳」仍可繼續上傳。'
+        : '網頁版關閉分頁後未上傳的暫存資料將會遺失，建議先上傳再離開。';
+    final shouldLeave = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('尚有未上傳的傷口草稿'),
+        content: Text('目前仍有 $count 個部位尚未上傳。\n$persistedNote'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('留在此頁'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('暫時離開'),
+          ),
+        ],
+      ),
+    );
+    if (shouldLeave == true && mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<void> _exportFHIRJson() async {
@@ -4075,68 +4665,28 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
     );
     final completedSites = <String>[];
     try {
-      final uid = await _ensureAnonymousUid();
+      final uid = await (widget.resolveUserUid ?? _ensureAnonymousUid)();
       final records = _capturedWounds.entries.map((entry) {
-        final partName = entry.key;
-        final record = entry.value;
-        return WoundUploadRecord(
-          bodySite: partName,
-          rgbBytes: record.rgbBytes,
-          thermalBytes: record.thermalBytes,
-          buildBundle: ({required String rgbUrl, required String thermalUrl}) {
-            final fhirObservation = FhirWoundObservation(
-              subject: widget.patient,
-              bodySite: partName,
-              bradenScore: bradenScore,
-              features: record.features,
-              woundTemp: record.woundTemp,
-              referenceTemp: record.referenceTemp,
-              captureTime: record.captureTime,
-            );
-            final rgbMedia = FhirMedia(
-              subject: widget.patient,
-              url: rgbUrl,
-              title: 'RGB Optical Image',
-              bodySite: partName,
-              captureTime: record.captureTime,
-            );
-            final thermalMedia = FhirMedia(
-              subject: widget.patient,
-              url: thermalUrl,
-              title: 'Thermal Infrared Image',
-              bodySite: partName,
-              captureTime: record.captureTime,
-            );
-            final tempObservation = FhirTemperatureObservation(
-              subject: widget.patient,
-              temperature: record.woundTemp,
-              bodySite: partName,
-              captureTime: record.captureTime,
-            );
-            return {
-              "resourceType": "Bundle",
-              "type": "collection",
-              "timestamp": FieldValue.serverTimestamp(),
-              "effectiveDateTime": record.captureTime.toUtc().toIso8601String(),
-              "bodySite": {"text": partName},
-              "entry": [
-                {"resource": fhirObservation.toJson()},
-                {"resource": tempObservation.toJson()},
-                {"resource": rgbMedia.toJson()},
-                {"resource": thermalMedia.toJson()},
-              ],
-            };
-          },
+        return _buildWoundUploadRecord(
+          patient: widget.patient,
+          bradenScore: bradenScore,
+          bodySite: entry.key,
+          record: entry.value,
         );
       }).toList();
       await WoundUploadService(
-        repository: const FirebaseWoundUploadRepository(),
+        repository:
+            widget.uploadRepository ?? const FirebaseWoundUploadRepository(),
       ).uploadRecords(
         uid: uid,
         patientDocId: widget.patientDocId,
         records: records,
-        onRecordUploaded: (bodySite) {
+        onRecordUploaded: (bodySite) async {
           completedSites.add(bodySite);
+          await _draftStore.deleteDraft(
+            patientDocId: widget.patientDocId,
+            bodySite: bodySite,
+          );
           if (mounted) {
             setState(() => _capturedWounds.remove(bodySite));
           }
@@ -4222,7 +4772,6 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
     String name,
     Set<String> existing,
   ) {
-    final messenger = ScaffoldMessenger.of(context);
     bool isJustCaptured = _capturedWounds.containsKey(name);
     bool isHistoricallyRecorded = existing.contains(name);
     Color dotColor;
@@ -4254,43 +4803,14 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
           child: GestureDetector(
             onTap: () async {
               if (isJustCaptured) {
-                messenger.showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      '✅ 已在本次暫存清單中，若需重拍請先上傳後再新增',
-                      style: TextStyle(fontSize: 14),
-                    ),
-                  ),
-                );
+                await _showCapturedDraftActions(name);
               } else {
-                final WoundPhotoRecord? result = await Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (context) => WoundCaptureWizardPage(
-                      patient: widget.patient,
-                      partName: name,
-                    ),
-                  ),
-                );
-                if (result != null && mounted) {
-                  setState(() {
-                    _capturedWounds[name] = result;
-                  });
-                  messenger.showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        '✅ 評估已暫存，請繼續標記或點擊上傳',
-                        style: TextStyle(fontSize: 14),
-                      ),
-                      backgroundColor: Colors.green,
-                    ),
-                  );
-                }
+                await _captureForSite(name);
               }
             },
             child: Container(
-            width: 38,
-            height: 38,
+              width: 38,
+              height: 38,
               decoration: BoxDecoration(
                 color: dotColor,
                 shape: BoxShape.circle,
@@ -4309,43 +4829,40 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          '${widget.patient.name} - 部位選擇',
-          style: const TextStyle(fontSize: 18),
+    return PopScope(
+      canPop: _capturedWounds.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _confirmLeaveWithDrafts();
+        }
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(
+            '${widget.patient.name} - 部位選擇',
+            style: const TextStyle(fontSize: 18),
+          ),
         ),
-      ),
-      body: SafeArea(
-        child: StreamBuilder<QuerySnapshot>(
-          stream: _woundsStream,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              debugPrint('載入傷口部位紀錄失敗: ${snapshot.error}');
-              return const Center(
-                child: Text(
-                  '傷口紀錄讀取失敗，請檢查網路後重新開啟頁面。',
-                  style: TextStyle(color: Colors.redAccent),
-                ),
-              );
-            }
-            Set<String> existingWounds = {};
-            if (snapshot.hasData) {
-              for (var doc in snapshot.data!.docs) {
-                var data = doc.data() as Map<String, dynamic>;
-                if (data['bodySite'] != null &&
-                      data['bodySite'] is Map &&
-                      data['bodySite']['text'] is String) {
-                    existingWounds.add(data['bodySite']['text'] as String);
-                }
+        body: SafeArea(
+          child: StreamBuilder<Set<String>>(
+            stream: _existingWoundsStream,
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                debugPrint('載入傷口部位紀錄失敗: ${snapshot.error}');
+                return const Center(
+                  child: Text(
+                    '傷口紀錄讀取失敗，請檢查網路後重新開啟頁面。',
+                    style: TextStyle(color: Colors.redAccent),
+                  ),
+                );
               }
-            }
+              final existingWounds = snapshot.data ?? const <String>{};
 
-            return SingleChildScrollView(
+              return SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
-              physics: const AlwaysScrollableScrollPhysics(),
-              child: Column(
-                children: [
+                physics: const AlwaysScrollableScrollPhysics(),
+                child: Column(
+                  children: [
                     Card(
                       margin: EdgeInsets.zero,
                       child: Padding(
@@ -4373,7 +4890,7 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
                           ],
                         ),
                       ),
-                  ),
+                    ),
                     const SizedBox(height: 12),
                     SegmentedButton<bool>(
                       segments: const [
@@ -4422,12 +4939,14 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
                                     size: 18,
                                   ),
                                   label: Text(site),
+                                  onDeleted: () => _removeCapturedDraft(site),
+                                  deleteButtonTooltipMessage: '移除此暫存草稿',
                                   visualDensity: VisualDensity.compact,
                                 ),
                               ),
                           ],
                         ),
-                    ),
+                      ),
                     ],
 
                   LayoutBuilder(
@@ -4507,6 +5026,7 @@ class _BodyPartSelectionPageState extends State<BodyPartSelectionPage> {
             ],
           ),
         ),
+      ),
       ),
     );
   }

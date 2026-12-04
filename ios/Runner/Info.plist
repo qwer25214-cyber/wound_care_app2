@@ -26,6 +26,10 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>需要使用相機拍攝病患傷口光學影像，以進行壓傷評估與追蹤紀錄。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>需要存取相簿以選取病患傷口光學與熱影像照片進行評估與紀錄。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

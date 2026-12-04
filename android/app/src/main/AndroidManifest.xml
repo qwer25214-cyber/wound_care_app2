@@ -1,4 +1,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 網路連線與網路狀態偵測（正式版連線 Firebase 必備） -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- 相機拍照（實機拍攝傷口影像用） -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <!-- 舊版 Android（12 以下）讀取相簿相容性；Android 13+ 由系統 Photo Picker 處理 -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- 外接 Type-C 紅外線熱像儀（USB OTG）；required="false" 避免不支援 OTG 的裝置無法安裝 -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
     <application
         android:label="wound_care_app2"
         android:name="${applicationName}"
