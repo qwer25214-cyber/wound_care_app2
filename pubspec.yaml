@@ -103,4 +103,4 @@ flutter:
   fonts:
     - family: NotoSansTC
       fonts:
-        - asset: assets/fonts/NotoSansTC-Variable.ttf
+        - asset: assets/fonts/NotoSansTC-Regular-Subset.ttf

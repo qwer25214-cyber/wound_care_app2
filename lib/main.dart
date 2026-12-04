@@ -13,6 +13,7 @@ import 'package:firebase_storage/firebase_storage.dart';
 import 'data/patient_repository.dart';
 import 'data/wound_draft.dart';
 import 'data/wound_draft_store.dart';
+import 'data/wound_image_disk_cache.dart';
 import 'data/wound_upload.dart';
 import 'data/wound_upload_repository.dart';
 import 'data/wound_upload_service.dart';
@@ -75,6 +76,8 @@ Future<void> main() async {
 }
 
 final WoundDraftStore _defaultWoundDraftStore = createDefaultWoundDraftStore();
+final WoundImageDiskCache _defaultWoundImageDiskCache =
+    createDefaultWoundImageDiskCache();
 
 class WoundCareApp extends StatelessWidget {
   const WoundCareApp({
@@ -98,11 +101,15 @@ class WoundCareApp extends StatelessWidget {
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,
-        // Web 端改用系統中文字體，避免首次載入下載 11.4 MB 的 NotoSansTC-Variable.ttf
+        // Web 端維持系統字體；手機端使用瘦身後的 NotoSansTC 子集字體，罕見字自動退回系統字體
         fontFamily: kIsWeb ? null : 'NotoSansTC',
-        fontFamilyFallback: kIsWeb
-            ? const ['PingFang TC', 'Microsoft JhengHei', 'Noto Sans TC', 'sans-serif']
-            : null,
+        fontFamilyFallback: const [
+          'Noto Sans CJK TC',
+          'PingFang TC',
+          'Microsoft JhengHei',
+          'Noto Sans TC',
+          'sans-serif',
+        ],
         scaffoldBackgroundColor: const Color(0xFF121212),
         appBarTheme: const AppBarTheme(
           backgroundColor: Color(0xFF1E1E1E),
@@ -442,8 +449,10 @@ Future<void> _deleteStoredMediaFromBundle(Map<String, dynamic> bundle) async {
   for (final url in storageUrls) {
     try {
       await FirebaseStorage.instance.refFromURL(url).delete();
+      await _defaultWoundImageDiskCache.remove(url);
     } on FirebaseException catch (error) {
       if (error.code != 'object-not-found') rethrow;
+      await _defaultWoundImageDiskCache.remove(url);
     }
   }
 }
@@ -1916,12 +1925,14 @@ class DualModalOverlayCard extends StatefulWidget {
   final Map<String, dynamic> data;
   final VoidCallback onDelete;
   final StorageImageLoader? imageLoader;
+  final WoundImageDiskCache? diskCache;
   const DualModalOverlayCard({
     super.key,
     required this.docId,
     required this.data,
     required this.onDelete,
     this.imageLoader,
+    this.diskCache,
   });
   @override
   State<DualModalOverlayCard> createState() => _DualModalOverlayCardState();
@@ -2020,11 +2031,24 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
     final value = source.trim();
     try {
       if (value.startsWith('https://') || value.startsWith('http://')) {
+        final diskCache =
+            widget.diskCache ??
+            (widget.imageLoader == null ? _defaultWoundImageDiskCache : null);
+        if (diskCache != null) {
+          final cachedBytes = await diskCache.get(value);
+          if (cachedBytes != null && cachedBytes.isNotEmpty) {
+            return _ImageLoadResult(cachedBytes, null);
+          }
+        }
+
         final imageLoader = widget.imageLoader;
         if (imageLoader != null) {
           final bytes = await imageLoader(value);
           if (bytes == null || bytes.isEmpty) {
             return const _ImageLoadResult(null, 'Storage 回傳空白圖片');
+          }
+          if (diskCache != null) {
+            unawaited(diskCache.put(value, bytes));
           }
           return _ImageLoadResult(bytes, null);
         }
@@ -2052,6 +2076,9 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
         }
         if (bytes == null || bytes.isEmpty) {
           return const _ImageLoadResult(null, 'Storage 回傳空白圖片');
+        }
+        if (diskCache != null) {
+          unawaited(diskCache.put(value, bytes));
         }
         return _ImageLoadResult(bytes, null);
       }
@@ -2215,6 +2242,7 @@ class _DualModalOverlayCardState extends State<DualModalOverlayCard> {
         bytes,
         fit: BoxFit.cover,
         width: double.infinity,
+        cacheWidth: 900,
         gaplessPlayback: true,
         filterQuality: FilterQuality.low,
         errorBuilder: (context, error, stackTrace) =>
