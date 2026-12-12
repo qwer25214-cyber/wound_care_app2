@@ -44,3 +44,10 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 android/jdk17.zip
+
+# Local ML model weights & archives (keep scripts tracked, ignore large binary weights)
+ml_models/**/*.pt
+ml_models/**/*.onnx
+ml_models/**/*.tflite
+ml_models/**/*.zip
+ml_models/outputs/
